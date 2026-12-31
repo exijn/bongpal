@@ -4,9 +4,10 @@
 
 ## 현재 상태
 
-- 완료: T1, T2, 사전 수정 (a)(b)(c), T3, T4, T5, T6, T7, T8
-- 다음 단계: T9 브리핑. `bongpal/briefing.py`에 아침/저녁 브리핑 본문 생성(DB + 템플릿), 2000자 분할,
-  게시 표식(중복 게시 확인용), 새 채널 1회 안내, 실패 시 일반 안내 문구를 만든다.
+- 완료: T1, T2, 사전 수정 (a)(b)(c), T3, T4, T5, T6, T7, T8, T9
+- 다음 단계: T10 스케줄러와 실패 복구. `bongpal/pipeline.py`에 단계별(collect/analyze/apply/post) run_log 기록,
+  분석 결과 저장(게시만 실패하면 AI 재호출 없음), 게시 전 표식 확인, asyncio 잠금, 재시작 시 RUNNING 정리,
+  APScheduler 연결, /sync 연결을 만든다.
 - 배포: `DEPLOY_ENABLED=false`로 고정돼 있다. 서버, Discord 토큰, Codex 로그인 없이 개발 중이다.
   배포 당일에 `docs/DEPLOY.md` 순서대로 한 번에 켠다. 그 전에는 `true`로 바꾸지 않는다.
 
@@ -93,3 +94,10 @@
   검토 버튼은 on_interaction에서 custom_id로 처리. `/sync`는 `client.sync_handler`(T10에서 연결)를 부른다.
 - 실행한 검증: ruff check, ruff format --check, pytest 162개 통과 (로컬). 명령 트리 등록을 로컬에서 확인.
 - 확인 못 함: 실제 Discord에서 명령 표시, 상호작용의 역할 정보, 버튼 동작 (CHECKLIST).
+
+### T9 브리핑
+
+- `briefing.py`: 아침/저녁 섹션, 원본 링크, 멘션 무력화, 2000자 분할 + 조각별 표식, 검토 대기는 건수만,
+  새 채널 1회 안내, 분석 실패 안내(세부 내용 없음), 이미 게시된 조각 찾기(`find_posted`).
+- 실행한 검증: ruff check, ruff format --check, pytest 169개 통과 (로컬).
+- 확인 못 함: 실제 출력 채널에서 보이는 모양, 링크 이동 (CHECKLIST).
