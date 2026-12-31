@@ -11,12 +11,16 @@ GitHub Actions (deploy job)
   └─ ssh deploy@서버 "deploy"   # 어떤 문자열을 보내도 서버가 무시한다
        └─ sshd가 authorized_keys의 forced command로 강제 실행:
             ~/bongpal/run-deploy.sh         (저장소 밖, 수정 불가 고정 스크립트)
+              0. flock으로 배포 잠금 (겹치는 배포 방지)
               1. git fetch && git reset --hard origin/main   (레포를 최신으로)
               2. exec bash deploy/deploy.sh                  (새 프로세스로 교체 실행)
-                   - DB 온라인 백업
+                   - 마지막 성공 배포 이후 문서만 바뀌었으면 재시작 없이 종료
+                   - DB 온라인 백업 (bongpal.dbtool, 무결성 검사)
                    - docker compose build && docker compose up -d
-                   - 헬스체크
-                   - 실패 시 이전 커밋 + 백업 DB로 복구
+                   - HEALTHCHECK healthy 대기 후 45초 동안 재시작 없는지 관찰
+                   - 실패 시 이전 커밋으로 되돌리고, 봇을 멈춘 뒤 백업 DB 복구
+                     (남은 -wal/-shm 삭제) 후 재기동
+                   - 마지막 줄: BONGPAL_DEPLOY_RESULT=deployed|skipped-docs-only|rolled-back|failed
 ```
 
 `run-deploy.sh`를 저장소 밖에 두고 수정 불가능한 고정 스크립트로 유지하는 이유: 만약 이 스크립트가
@@ -44,6 +48,9 @@ GitHub Actions (deploy job)
    ```bash
    #!/usr/bin/env bash
    set -euo pipefail
+   exec 9>"$HOME/bongpal/.deploy.lock"
+   flock -w 900 9 || { echo "다른 배포가 진행 중"; echo "BONGPAL_DEPLOY_RESULT=failed"; exit 1; }
+   export BONGPAL_LOCK_HELD=1
    REPO_DIR="$HOME/bongpal/app"
    cd "$REPO_DIR"
    git fetch origin main
@@ -74,4 +81,7 @@ GitHub Actions (deploy job)
 
 ## 문서만 바뀐 push
 
-`docs/` 또는 저장소 루트의 `*.md` 파일만 바뀐 push는 `deploy` job이 자동으로 건너뛴다.
+deploy job은 한 번에 하나만 실행된다(`concurrency: deploy-production`). 대기 중인 배포가 새 push로
+대체될 수 있으므로, 문서만 바뀌었는지는 서버의 `deploy.sh`가 마지막으로 성공 배포된 커밋
+(`~/bongpal/.last_good_sha`)과 비교해 판단한다. `docs/` 또는 루트 `*.md`만 바뀌었으면 컨테이너를 다시
+만들지 않고, Actions 요약에 "배포 건너뜀"으로 남는다.

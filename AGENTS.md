@@ -32,12 +32,17 @@ Python, discord.py, SQLite(WAL), APScheduler, Pydantic, pytest, ruff, Docker Com
 
 ## 작업 방식
 
-1. 시작할 때 `git status`, 현재 브랜치, 원격 상태, `docs/PLAN.md`의 체크박스를 확인하고 첫 미완료 작업부터 이어간다.
+1. 시작할 때 가장 먼저 `docs/PROGRESS.md`를 읽는다(지난 세션까지 끝난 일, 정확한 다음 단계, 실제로
+   실행한 검증, 확인하지 못한 것). 그다음 `git status`, 현재 브랜치, 원격 상태, `docs/PLAN.md`의
+   체크박스를 확인하고 첫 미완료 작업부터 이어간다.
 2. 개인 저장소이므로 PR 없이 `main`에서 작업하고 바로 push한다.
 3. 작업 하나를 구현하고, 테스트를 작성하고, 아래 검증을 통과시킨 뒤 PLAN에 체크하고 커밋, push한다. 검증에 실패한 코드는 push하지 않는다.
-4. push한 뒤 GitHub Actions 결과를 확인한다. 실패하면 다음 작업보다 먼저 고친다.
-5. 작업마다 승인을 기다리지 않고 다음 작업으로 넘어간다.
-6. push 전에 원격이 앞서 있으면 `git pull --rebase`로 맞춘다. Codex와 Claude Code를 같은 폴더에서 동시에 돌리지 않는다.
+   커밋할 때마다 `docs/PROGRESS.md`를 갱신한다.
+4. 서버, 실제 Discord, 실제 Codex 로그인이 있어야 확인되는 완료 조건은 확인됐다고 표시하지 않고
+   `docs/CHECKLIST.md`에 적는다. PLAN 체크는 이런 항목을 체크리스트로 넘긴 상태에서 한다.
+5. push한 뒤 GitHub Actions 결과를 확인한다. 실패하면 다음 작업보다 먼저 고친다.
+6. 작업마다 승인을 기다리지 않고 다음 작업으로 넘어간다.
+7. push 전에 원격이 앞서 있으면 `git pull --rebase`로 맞춘다. Codex와 Claude Code를 같은 폴더에서 동시에 돌리지 않는다.
 
 ## 배포
 

@@ -3,24 +3,53 @@
 discord.py나 네트워크에 의존하지 않는 순수 로직만 둔다. 실제 Discord REST 응답(JSON)을
 입력으로 받아 변환하는 어댑터 함수도 여기 포함하지만, 네트워크 호출 자체는
 `bongpal.discord_api`에 있다. 그래서 이 모듈은 전부 가짜 데이터만으로 단위 테스트할 수 있다.
+
+## 공개 범위 판단
+
+소스 채널은 "출력 채널을 볼 수 있는 모든 사람이 소스 채널도 볼 수 있을 때"만 수집한다. 멤버 목록
+(Server Members intent)이 없으므로 역할 조합 전체에 대해 보수적으로 판단하고, 확신할 수 없으면
+수집하지 않는다.
+
+Discord 실효 권한 계산(채널 단위):
+
+1. base = @everyone 역할 권한 | 멤버가 가진 모든 역할 권한. ADMINISTRATOR면 모든 권한.
+2. @everyone overwrite: base &= ~deny; base |= allow
+3. 역할 overwrite: 멤버가 가진 역할들의 deny를 모두 모아 빼고, allow를 모두 모아 더한다.
+4. 멤버 overwrite: deny 빼고 allow 더한다.
+
+카테고리의 overwrite는 실행 시점에 상속되지 않는다(동기화는 채널 overwrite를 복사하는 것뿐).
+그래서 채널 자신의 overwrite만 본다.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-VIEW_CHANNEL_BIT = 0x400  # Discord Permissions.view_channel
+VIEW_CHANNEL_BIT = 0x400  # Permissions.view_channel
+ADMINISTRATOR_BIT = 0x8  # Permissions.administrator
 
 TEXTY_TYPES = frozenset({"text", "announcement", "forum"})
 CATEGORY_TYPE = "category"
 
 _CHANNEL_TYPE_MAP = {0: "text", 5: "announcement", 15: "forum", 4: "category"}
 
+OVERWRITE_ROLE = 0
+OVERWRITE_MEMBER = 1
+
 
 @dataclass(frozen=True)
 class RoleInfo:
     id: str
     name: str
+    permissions: int = 0
+
+
+@dataclass(frozen=True)
+class Overwrite:
+    id: str
+    type: int  # 0 = 역할, 1 = 멤버
+    allow: int = 0
+    deny: int = 0
 
 
 @dataclass(frozen=True)
@@ -29,8 +58,11 @@ class ChannelInfo:
     name: str
     type: str
     parent_id: str | None = None
-    everyone_denied: bool = False
-    has_member_overwrite: bool = False
+    overwrites: tuple[Overwrite, ...] = field(default_factory=tuple)
+
+    @property
+    def has_member_overwrite(self) -> bool:
+        return any(ow.type == OVERWRITE_MEMBER for ow in self.overwrites)
 
 
 @dataclass
@@ -42,10 +74,17 @@ class ResolutionResult:
     collected_channel_ids: list[str]
     skipped: list[tuple[str, str]]  # (channel_id, 사유)
     problems: list[str]  # 이름 해석 실패(한글, 이름만 - ID/토큰 없음)
+    channels: list[ChannelInfo] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
         return not self.problems
+
+    def channel(self, channel_id: str) -> ChannelInfo | None:
+        for c in self.channels:
+            if c.id == channel_id:
+                return c
+        return None
 
 
 class NameResolutionError(Exception):
@@ -93,45 +132,167 @@ def resolve_admin_role_ids(admin_role_names: list[str], roles: list[RoleInfo]) -
 
 
 def resolve_output_channel(output_channel_name: str, channels: list[ChannelInfo]) -> ChannelInfo:
-    candidates = [c for c in channels if c.type in TEXTY_TYPES]
+    candidates = [c for c in channels if c.type in ("text", "announcement")]
     match, names = _unique_contains(output_channel_name, candidates, key=lambda c: c.name)
     if match is None:
         raise NameResolutionError("출력 채널", output_channel_name, names or [])
     return match
 
 
-def resolve_excluded_channel_ids(
+def match_exclusion_names(
     excluded_channel_names: list[str], channels: list[ChannelInfo]
-) -> tuple[set[str], list[str]]:
-    """제외 이름별로 매칭된 채널/카테고리를 제외 집합에 넣는다(카테고리는 하위 채널도 포함).
+) -> tuple[list[ChannelInfo], list[str]]:
+    """제외 이름마다 이름에 그 문자열이 들어간 채널/카테고리를 찾는다(최초 seed용).
 
-    매칭이 0개인 이름은 missing으로 반환한다(호출자가 거부 처리한다). 매칭이 여러 개면 더
-    안전한 쪽으로 모두 제외한다.
+    매칭이 0개인 이름은 missing으로 돌려준다(호출자가 수집을 거부한다). 여러 개면 모두 제외한다.
     """
-    by_parent: dict[str, list[ChannelInfo]] = {}
-    for c in channels:
-        if c.parent_id:
-            by_parent.setdefault(c.parent_id, []).append(c)
-
-    excluded_ids: set[str] = set()
+    matched: dict[str, ChannelInfo] = {}
     missing: list[str] = []
     for name in excluded_channel_names:
         needle = name.strip().lower()
-        matches = [c for c in channels if needle in c.name.lower()]
-        if not matches:
+        hits = [c for c in channels if needle in c.name.lower()]
+        if not hits:
             missing.append(name)
+        for c in hits:
+            matched[c.id] = c
+    return list(matched.values()), missing
+
+
+def expand_exclusions(excluded_ids: set[str], channels: list[ChannelInfo]) -> set[str]:
+    """제외 ID 집합에 카테고리가 있으면 지금 그 카테고리에 속한 채널까지 넓힌다."""
+    expanded = set(excluded_ids)
+    for c in channels:
+        if c.parent_id and c.parent_id in excluded_ids:
+            expanded.add(c.id)
+    return expanded
+
+
+def resolve_excluded_channel_ids(
+    excluded_channel_names: list[str], channels: list[ChannelInfo]
+) -> tuple[set[str], list[str]]:
+    matched, missing = match_exclusion_names(excluded_channel_names, channels)
+    return expand_exclusions({c.id for c in matched}, channels), missing
+
+
+# --- 실효 권한 ---------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PermissionContext:
+    guild_id: str  # @everyone 역할 ID와 같다
+    role_permissions: dict[str, int]  # 역할 ID -> 기본 권한
+
+    def is_admin_role(self, role_id: str) -> bool:
+        return bool(self.role_permissions.get(role_id, 0) & ADMINISTRATOR_BIT)
+
+
+def _overwrite_for(channel: ChannelInfo, target_id: str, target_type: int) -> Overwrite | None:
+    for ow in channel.overwrites:
+        if ow.id == target_id and ow.type == target_type:
+            return ow
+    return None
+
+
+def guaranteed_viewable(channel: ChannelInfo, ctx: PermissionContext, holder: str | None) -> bool:
+    """`holder` 역할을 가진(None이면 아무 역할도 없는) 모든 멤버가 채널을 볼 수 있는지.
+
+    멤버가 다른 역할을 더 가질 수 있으므로 최악의 조합을 가정한다. 다른 역할은 기본 권한을 더할 수는
+    있어도 빼지는 못하지만, 그 역할의 deny overwrite는 시야를 막을 수 있다. 그래서 관리자 권한이
+    없는 모든 역할의 deny를 한꺼번에 적용하고, allow는 `holder` 자신의 것만 인정한다.
+    멤버 단위 overwrite는 고려하지 않는다(그런 채널은 호출자가 따로 제외한다).
+    """
+    everyone_id = ctx.guild_id
+    base = ctx.role_permissions.get(everyone_id, 0)
+    if holder is not None and holder != everyone_id:
+        base |= ctx.role_permissions.get(holder, 0)
+    if base & ADMINISTRATOR_BIT:
+        return True
+
+    perms = base
+    ev = _overwrite_for(channel, everyone_id, OVERWRITE_ROLE)
+    if ev is not None:
+        perms = (perms & ~ev.deny) | ev.allow
+
+    worst_deny = 0
+    for ow in channel.overwrites:
+        if ow.type != OVERWRITE_ROLE or ow.id == everyone_id:
             continue
-        for c in matches:
-            excluded_ids.add(c.id)
-            if c.type == CATEGORY_TYPE:
-                for child in by_parent.get(c.id, []):
-                    excluded_ids.add(child.id)
-    return excluded_ids, missing
+        if ctx.is_admin_role(ow.id):
+            continue
+        worst_deny |= ow.deny
+
+    holder_allow = 0
+    if holder is not None and holder != everyone_id:
+        own = _overwrite_for(channel, holder, OVERWRITE_ROLE)
+        if own is not None:
+            holder_allow = own.allow
+
+    perms = (perms & ~worst_deny) | holder_allow
+    return bool(perms & VIEW_CHANNEL_BIT)
+
+
+def may_be_viewed_without(channel: ChannelInfo, ctx: PermissionContext, role_id: str) -> bool:
+    """`role_id`가 없는(관리자도 아닌) 멤버 중 누군가 채널을 볼 수도 있는지. 애매하면 True."""
+    everyone_id = ctx.guild_id
+    if role_id == everyone_id:
+        return False  # 모든 멤버가 @everyone을 가진다
+
+    for ow in channel.overwrites:
+        if ow.type == OVERWRITE_MEMBER and ow.allow & VIEW_CHANNEL_BIT:
+            return True
+        if (
+            ow.type == OVERWRITE_ROLE
+            and ow.id != role_id
+            and not ctx.is_admin_role(ow.id)
+            and ow.allow & VIEW_CHANNEL_BIT
+        ):
+            return True
+
+    ev = _overwrite_for(channel, everyone_id, OVERWRITE_ROLE)
+    if ev is not None and ev.deny & VIEW_CHANNEL_BIT:
+        return False  # 기본 권한의 VIEW는 @everyone deny로 모두 막힌다
+
+    # @everyone 단계에서 막히지 않으므로 VIEW를 기본 권한으로 가진 역할이면 볼 수 있다.
+    for rid, perms in ctx.role_permissions.items():
+        if rid == role_id or perms & ADMINISTRATOR_BIT:
+            continue
+        if perms & VIEW_CHANNEL_BIT:
+            return True
+    return False
+
+
+def audience_role(output: ChannelInfo, ctx: PermissionContext, member_role_id: str) -> str | None:
+    """출력 채널 시청자가 모두 갖는다고 확신할 수 있는 역할. 확신할 수 없으면 None(=아무나)."""
+    if member_role_id == ctx.guild_id:
+        return None
+    if may_be_viewed_without(output, ctx, member_role_id):
+        return None
+    return member_role_id
+
+
+def source_visibility_reason(
+    source: ChannelInfo, ctx: PermissionContext, audience: str | None
+) -> str | None:
+    """수집해도 되면 None, 아니면 제외 사유."""
+    if source.has_member_overwrite:
+        return "MEMBER_OVERWRITE"
+    if not guaranteed_viewable(source, ctx, audience):
+        return "VISIBILITY"
+    return None
 
 
 def compute_collection_plan(
-    channels: list[ChannelInfo], output_channel_id: str, excluded_ids: set[str]
+    channels: list[ChannelInfo],
+    output_channel_id: str,
+    excluded_ids: set[str],
+    ctx: PermissionContext,
+    member_role_id: str,
 ) -> tuple[list[ChannelInfo], list[tuple[ChannelInfo, str]]]:
+    by_id = {c.id: c for c in channels}
+    output = by_id[output_channel_id]
+    audience = audience_role(output, ctx, member_role_id)
+    expanded = expand_exclusions(excluded_ids, channels)
+
     collected: list[ChannelInfo] = []
     skipped: list[tuple[ChannelInfo, str]] = []
     for c in channels:
@@ -139,12 +300,12 @@ def compute_collection_plan(
             continue
         if c.id == output_channel_id:
             continue
-        if c.id in excluded_ids:
-            skipped.append((c, "EXCLUDED_CHANNELS"))
-        elif c.everyone_denied:
-            skipped.append((c, "VISIBILITY"))
-        elif c.has_member_overwrite:
-            skipped.append((c, "MEMBER_OVERWRITE"))
+        if c.id in expanded:
+            skipped.append((c, "EXCLUDED"))
+            continue
+        reason = source_visibility_reason(c, ctx, audience)
+        if reason is not None:
+            skipped.append((c, reason))
         else:
             collected.append(c)
     return collected, skipped
@@ -154,43 +315,26 @@ def compute_collection_plan(
 
 
 def role_from_json(raw: dict) -> RoleInfo:
-    return RoleInfo(id=str(raw["id"]), name=raw["name"])
+    return RoleInfo(id=str(raw["id"]), name=raw["name"], permissions=int(raw.get("permissions", 0)))
 
 
-def _deny_view(overwrites: list[dict], target_id: str, target_type: int) -> bool | None:
-    for ow in overwrites:
-        if str(ow.get("id")) == target_id and int(ow.get("type", -1)) == target_type:
-            return bool(int(ow.get("deny", 0)) & VIEW_CHANNEL_BIT)
-    return None
+def overwrite_from_json(raw: dict) -> Overwrite:
+    return Overwrite(
+        id=str(raw["id"]),
+        type=int(raw.get("type", -1)),
+        allow=int(raw.get("allow", 0)),
+        deny=int(raw.get("deny", 0)),
+    )
 
 
-def _has_member_overwrite(overwrites: list[dict]) -> bool:
-    return any(int(ow.get("type", -1)) == 1 for ow in overwrites)
-
-
-def channel_from_json(raw: dict, by_id: dict[str, dict], member_role_id: str) -> ChannelInfo:
-    """`raw`는 Discord `/guilds/{id}/channels` 응답의 채널 하나. `by_id`는 같은 길드의
-    전체 채널을 id로 찾을 수 있는 맵이다(카테고리 상속 계산에 필요)."""
-    own_overwrites = raw.get("permission_overwrites", [])
-    own_deny = _deny_view(own_overwrites, member_role_id, target_type=0)
-    if own_deny is None:
-        parent = by_id.get(str(raw.get("parent_id"))) if raw.get("parent_id") else None
-        if parent is not None:
-            parent_deny = _deny_view(
-                parent.get("permission_overwrites", []), member_role_id, target_type=0
-            )
-            own_deny = bool(parent_deny) if parent_deny is not None else False
-        else:
-            own_deny = False
-
+def channel_from_json(raw: dict) -> ChannelInfo:
     parent_id = raw.get("parent_id")
     return ChannelInfo(
         id=str(raw["id"]),
-        name=raw["name"],
-        type=_CHANNEL_TYPE_MAP.get(raw["type"], "other"),
+        name=raw.get("name") or "",
+        type=_CHANNEL_TYPE_MAP.get(int(raw["type"]), "other"),
         parent_id=str(parent_id) if parent_id else None,
-        everyone_denied=bool(own_deny),
-        has_member_overwrite=_has_member_overwrite(own_overwrites),
+        overwrites=tuple(overwrite_from_json(o) for o in raw.get("permission_overwrites", [])),
     )
 
 
@@ -202,16 +346,19 @@ def build_resolution(
     member_role_name: str,
     admin_role_names: list[str],
     output_channel_name: str,
-    excluded_channel_names: list[str],
+    excluded_ids: set[str],
 ) -> ResolutionResult:
-    """원시 Discord JSON과 설정 이름들을 받아 전체 해석 결과를 한 번에 계산한다.
+    """원시 Discord JSON과 설정을 받아 전체 해석 결과를 한 번에 계산한다.
 
-    역할 해석이 실패하면(모호하거나 없음) 공개 범위를 역할 기준으로 판단할 수 없으므로
-    채널 수집 계획은 비워 둔다 - 어차피 `problems`가 비어 있지 않으면 호출자가 실제 수집을
-    시작하지 않는다.
+    `excluded_ids`는 DB의 제외 목록(채널 또는 카테고리 ID)이다. 역할이나 출력 채널 해석이
+    실패하면 공개 범위를 판단할 수 없으므로 수집 계획은 비워 둔다.
     """
     problems: list[str] = []
     roles = [role_from_json(r) for r in raw_roles]
+    channels = [channel_from_json(c) for c in raw_channels]
+    ctx = PermissionContext(
+        guild_id=guild_id, role_permissions={r.id: r.permissions for r in roles}
+    )
 
     member_role_id: str | None = None
     try:
@@ -225,28 +372,20 @@ def build_resolution(
     except NameResolutionError as exc:
         problems.append(str(exc))
 
+    output_channel_id: str | None = None
+    try:
+        output_channel_id = resolve_output_channel(output_channel_name, channels).id
+    except NameResolutionError as exc:
+        problems.append(str(exc))
+
     collected_ids: list[str] = []
     skipped_pairs: list[tuple[str, str]] = []
-    output_channel_id: str | None = None
-
-    if member_role_id is not None:
-        by_id = {str(c["id"]): c for c in raw_channels}
-        channels = [channel_from_json(c, by_id, member_role_id) for c in raw_channels]
-
-        try:
-            output_channel = resolve_output_channel(output_channel_name, channels)
-            output_channel_id = output_channel.id
-        except NameResolutionError as exc:
-            problems.append(str(exc))
-
-        excluded_ids, missing = resolve_excluded_channel_ids(excluded_channel_names, channels)
-        for name in missing:
-            problems.append(f"EXCLUDED_CHANNELS 항목 '{name}' 매칭 채널 없음")
-
-        if output_channel_id is not None:
-            collected, skipped = compute_collection_plan(channels, output_channel_id, excluded_ids)
-            collected_ids = [c.id for c in collected]
-            skipped_pairs = [(c.id, reason) for c, reason in skipped]
+    if member_role_id is not None and output_channel_id is not None:
+        collected, skipped = compute_collection_plan(
+            channels, output_channel_id, excluded_ids, ctx, member_role_id
+        )
+        collected_ids = [c.id for c in collected]
+        skipped_pairs = [(c.id, reason) for c, reason in skipped]
 
     return ResolutionResult(
         guild_id=guild_id,
@@ -256,4 +395,5 @@ def build_resolution(
         collected_channel_ids=collected_ids,
         skipped=skipped_pairs,
         problems=problems,
+        channels=channels,
     )

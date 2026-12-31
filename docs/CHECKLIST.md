@@ -1,0 +1,16 @@
+# 사용자 확인 체크리스트
+
+서버, 실제 Discord, 실제 Codex 로그인이 있어야 확인할 수 있는 항목이다. 개발 PC에서는 가짜 데이터와
+Mock으로만 확인했으므로, 배포 당일 `docs/DEPLOY.md` 순서대로 진행하면서 하나씩 체크한다.
+
+## 배포와 운영
+
+- [ ] Docker 이미지가 서버에서 빌드된다 (개발 PC에 Docker가 없어 빌드를 한 번도 실행하지 못했다).
+- [ ] 컨테이너 HEALTHCHECK가 봇 연결 후 `healthy`가 된다 (`docker inspect` 확인).
+- [ ] 첫 배포 결과가 Actions 요약에 "배포 완료"로 나오고 `~/bongpal/.last_good_sha`가 생긴다.
+- [ ] 일부러 실패하는 커밋(예: 잘못된 토큰)을 배포하면 크래시 루프가 감지되고 이전 버전으로 되돌아간다.
+      (가짜 docker로는 시나리오 테스트를 했지만 실제 Docker 동작은 확인하지 못했다.)
+- [ ] 롤백 시 DB 복구가 `docker compose run`으로 실제 볼륨에 적용되고 `-wal`/`-shm`이 남지 않는다.
+- [ ] 문서만 바꾼 push가 Actions 요약에 "배포 건너뜀 (문서만 변경)"으로 나온다.
+- [ ] 두 push를 연달아 하면 두 번째 deploy job이 첫 번째가 끝날 때까지 기다린다.
+- [ ] 서버의 `run-deploy.sh`가 `flock`을 잡는다 (`flock`이 설치돼 있는지 포함).
