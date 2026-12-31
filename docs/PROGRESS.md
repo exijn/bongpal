@@ -4,9 +4,10 @@
 
 ## 현재 상태
 
-- 완료: T1, T2, T3 전 사전 수정 (a) 공개 범위 실효 권한, (b) 제안 테이블 계획, (c) 배포 준비 확인/잠금/복구
-- 다음 단계: T3 메시지 수집. `channel_exclusions` 테이블과 ENV seed부터 만들고, `collector.py`에서
-  체크포인트 증분 수집을 구현한다.
+- 완료: T1, T2, 사전 수정 (a)(b)(c), T3
+- 다음 단계: T4 업무와 일정 관리. `0003_tasks.sql`에 tasks(version 포함), task_assignees, events,
+  item_sources, change_log, proposals, proposal_sources, run_log를 만들고 `bongpal/tasks.py`에 상태 전이,
+  변경 이력, 제안 승인(버전 비교, 조건부 UPDATE), 제외 채널 숨김 조회를 구현한다.
 - 배포: `DEPLOY_ENABLED=false`로 고정돼 있다. 서버, Discord 토큰, Codex 로그인 없이 개발 중이다.
   배포 당일에 `docs/DEPLOY.md` 순서대로 한 번에 켠다. 그 전에는 `true`로 바꾸지 않는다.
 
@@ -33,5 +34,15 @@
 - (c) `bongpal.health` heartbeat + Docker HEALTHCHECK, `deploy.sh`가 healthy 후 45초 안정성 관찰,
   CI concurrency group, 서버 flock, 문서만 변경 판단을 서버의 마지막 성공 배포 기준으로 이동,
   `bongpal.dbtool`로 무결성 검사 후 복구하고 남은 WAL/SHM 삭제.
-- 실행한 검증: ruff check, ruff format --check, pytest 44개 통과 (로컬). Actions 결과는 push 후 확인.
+- 실행한 검증: ruff check, ruff format --check, pytest 44개 통과 (로컬), Actions 테스트 통과(배포 단계는 DEPLOY_ENABLED=false로 skipped 확인).
 - 확인 못 함: 실제 Docker HEALTHCHECK, 실제 배포/롤백 (CHECKLIST에 등록).
+
+### T3 메시지 수집
+
+- `migrations/0002_collection.sql`: channel_exclusions, sources(채널/스레드별 체크포인트), messages, ai_usage.
+- `collector.py`: ENV seed(1회), 수집 단위 동기화(제외/사라짐 → 즉시 본문 삭제), 공개 스레드/포럼 포스트,
+  페이지 단위 트랜잭션 체크포인트, RESCAN_DAYS 재조회(끝까지 성공했을 때만 삭제 판단), 보관 기간,
+  실시간 수정/삭제, 새 채널 안내 표시, 분석 대기열과 하루 AI 호출 횟수.
+- `discord_api.py`: discord.py HTTP 클라이언트로 원시 JSON 조회. `bot.py`: DB 연결, seed, 실시간 이벤트.
+- 실행한 검증: ruff check, ruff format --check, pytest 66개 통과 (로컬).
+- 확인 못 함: 실제 Discord 스레드/포럼 응답 형식, 레이트 리밋, 실시간 이벤트 (CHECKLIST).

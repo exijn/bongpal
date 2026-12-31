@@ -1,7 +1,6 @@
 """discord.py 게이트웨이 클라이언트.
 
-연결, 지정 서버(`SERVER`) 외 무시, 이름 해석/공개 범위 점검 실행을 담당한다.
-실제 메시지 수집(T3)과 명령어(T8)는 이 클라이언트에 이어 붙인다.
+연결, 지정 서버(`SERVER`) 외 무시, 이름 해석/공개 범위 점검, 실시간 수정/삭제 반영을 담당한다.
 """
 
 from __future__ import annotations
@@ -9,18 +8,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import sqlite3
 
 import discord
 
-from bongpal import health
+from bongpal import collector, health
 from bongpal.config import Settings
 from bongpal.discord_api import DiscordRest
-from bongpal.guild import (
-    ResolutionResult,
-    build_resolution,
-    channel_from_json,
-    match_exclusion_names,
-)
+from bongpal.guild import ResolutionResult, build_resolution, channel_from_json
+from bongpal.timeutil import utcnow
 
 logger = logging.getLogger("bongpal.bot")
 
@@ -33,12 +29,43 @@ def build_intents() -> discord.Intents:
     return intents
 
 
+async def resolve(
+    rest: DiscordRest, conn: sqlite3.Connection, settings: Settings, guild_id: str
+) -> ResolutionResult:
+    """이름 해석과 공개 범위를 계산한다. 최초 1회는 `.env`의 제외 목록을 DB에 seed한다."""
+    raw_roles = await rest.guild_roles(guild_id)
+    raw_channels = await rest.guild_channels(guild_id)
+    missing = collector.seed_exclusions(
+        conn,
+        settings.excluded_channel_names,
+        [channel_from_json(c) for c in raw_channels],
+        utcnow(),
+    )
+    result = build_resolution(
+        guild_id=guild_id,
+        raw_roles=raw_roles,
+        raw_channels=raw_channels,
+        member_role_name=settings.member_role,
+        admin_role_names=settings.admin_role_names,
+        output_channel_name=settings.output_channel,
+        excluded_ids=collector.excluded_ids(conn),
+    )
+    result.problems.extend(f"EXCLUDED_CHANNELS 항목 '{n}' 매칭 채널 없음" for n in missing)
+    return result
+
+
 class BongpalClient(discord.Client):
-    def __init__(self, settings: Settings) -> None:
-        super().__init__(intents=build_intents())
+    def __init__(self, settings: Settings, conn: sqlite3.Connection) -> None:
+        super().__init__(intents=build_intents(), allowed_mentions=discord.AllowedMentions.none())
         self.settings = settings
+        self.conn = conn
+        self.guild_id: str | None = None
         self.resolution: ResolutionResult | None = None
         self._heartbeat_task: asyncio.Task | None = None
+
+    @property
+    def rest(self) -> DiscordRest:
+        return DiscordRest(self.http)
 
     async def setup_hook(self) -> None:
         health.clear()
@@ -54,27 +81,13 @@ class BongpalClient(discord.Client):
                     logger.warning("heartbeat 기록 실패")
             await asyncio.sleep(health.HEARTBEAT_INTERVAL_SECONDS)
 
-    def is_target_guild(self, guild_id: int) -> bool:
-        return self.resolution is not None and str(guild_id) == self.resolution.guild_id
+    def is_target_guild(self, guild_id: int | None) -> bool:
+        return guild_id is not None and self.guild_id is not None and str(guild_id) == self.guild_id
 
-    async def refresh_resolution(self, guild_id: str) -> ResolutionResult:
-        """이름 해석과 공개 범위를 다시 계산한다. 시작 시, 그리고 매 정기 실행 직전에 부른다."""
-        rest = DiscordRest(self.http)
-        raw_roles = await rest.guild_roles(guild_id)
-        raw_channels = await rest.guild_channels(guild_id)
-        matched, missing = match_exclusion_names(
-            self.settings.excluded_channel_names, [channel_from_json(c) for c in raw_channels]
-        )
-        result = build_resolution(
-            guild_id=guild_id,
-            raw_roles=raw_roles,
-            raw_channels=raw_channels,
-            member_role_name=self.settings.member_role,
-            admin_role_names=self.settings.admin_role_names,
-            output_channel_name=self.settings.output_channel,
-            excluded_ids={c.id for c in matched},
-        )
-        result.problems.extend(f"EXCLUDED_CHANNELS 항목 '{n}' 매칭 채널 없음" for n in missing)
+    async def refresh_resolution(self) -> ResolutionResult:
+        """시작 시, 그리고 매 실행 직전에 부른다."""
+        assert self.guild_id is not None
+        result = await resolve(self.rest, self.conn, self.settings, self.guild_id)
         self.resolution = result
         if result.problems:
             for problem in result.problems:
@@ -100,14 +113,41 @@ class BongpalClient(discord.Client):
             return
 
         guild = matches[0]
-        other_guild_names = [g.name for g in self.guilds if g.id != guild.id]
-        if other_guild_names:
-            logger.warning("지정되지 않은 서버는 무시합니다: %s", ", ".join(other_guild_names))
-
-        await self.refresh_resolution(str(guild.id))
+        if self.guild_id is None:
+            self.guild_id = str(guild.id)
+            others = [g.name for g in self.guilds if g.id != guild.id]
+            if others:
+                logger.warning("지정되지 않은 서버는 무시합니다: %s", ", ".join(others))
+            await self.refresh_resolution()
         logger.info("박봉팔 Discord 연결 완료")
 
-    async def on_message(self, message: discord.Message) -> None:
-        if message.guild is None or not self.is_target_guild(message.guild.id):
+    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
+        if not self.is_target_guild(payload.guild_id):
             return
-        # 메시지 수집은 T3에서 구현한다.
+        content = payload.data.get("content")
+        collector.apply_realtime_edit(self.conn, str(payload.message_id), content, utcnow())
+
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
+        if not self.is_target_guild(payload.guild_id):
+            return
+        collector.apply_realtime_delete(self.conn, [str(payload.message_id)], utcnow())
+
+    async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
+        if not self.is_target_guild(payload.guild_id):
+            return
+        ids = [str(i) for i in payload.message_ids]
+        collector.apply_realtime_delete(self.conn, ids, utcnow())
+
+    async def collect_once(self) -> collector.CollectStats:
+        result = await self.refresh_resolution()
+        assert self.user is not None
+        return await collector.collect(
+            self.conn,
+            self.rest,
+            result,
+            bot_user_id=str(self.user.id),
+            now=utcnow(),
+            backfill_days=self.settings.initial_backfill_days,
+            rescan_days=self.settings.rescan_days,
+            retention_days=self.settings.message_retention_days,
+        )

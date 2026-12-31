@@ -23,21 +23,20 @@ def main() -> None:
     settings = load_settings()
 
     conn = connect(settings.db_path)
-    try:
-        applied = run_migrations(conn)
-        if applied:
-            logger.info("migration 적용: count=%d", len(applied))
-        else:
-            logger.info("migration 적용할 항목 없음")
-    finally:
-        conn.close()
+    applied = run_migrations(conn)
+    if applied:
+        logger.info("migration 적용: count=%d", len(applied))
+    else:
+        logger.info("migration 적용할 항목 없음")
 
-    client = BongpalClient(settings=settings)
+    client = BongpalClient(settings=settings, conn=conn)
     try:
         client.run(settings.discord_bot_token, log_handler=None)
     except discord.LoginFailure:
         logger.error("Discord 로그인 실패: DISCORD_BOT_TOKEN을 확인하세요")
         sys.exit(1)
+    finally:
+        conn.close()
 
 
 if __name__ == "__main__":
