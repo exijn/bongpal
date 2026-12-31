@@ -55,6 +55,9 @@ def main() -> None:
     except discord.LoginFailure:
         logger.error("Discord 로그인 실패: DISCORD_BOT_TOKEN을 확인하세요")
         sys.exit(1)
+    except discord.PrivilegedIntentsRequired:
+        logger.error("Discord 개발자 포털에서 봇의 Message Content Intent를 켜세요")
+        sys.exit(1)
     finally:
         scheduler.shutdown()
         conn.close()

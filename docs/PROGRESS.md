@@ -4,10 +4,11 @@
 
 ## 현재 상태
 
-- 완료: T1~T12 전부, 사전 수정 (a)(b)(c). MVP 코드는 끝났고 배포만 남았다.
-- 다음 단계: 배포 당일 `docs/DEPLOY.md`를 0단계부터 순서대로 진행하고, `docs/CHECKLIST.md`를 체크한다.
-  체크리스트에서 문제가 나오면 그 항목부터 고친다. 맨 위 "배포 전에 결정할 것" 두 항목은 사용자 판단이다.
-- 배포: `DEPLOY_ENABLED=false`로 고정돼 있다. DEPLOY.md 7단계 전에는 `true`로 바꾸지 않는다.
+- 완료: T1~T12 전부, 사전 수정 (a)(b)(c), 배포 전 수정 네 가지(2027-01-01), DEPLOY.md 1~6단계.
+- 막힌 것: Discord 봇의 Message Content Intent가 꺼져 있다(`GET /applications/@me`로 확인). 사용자가 켜야 한다.
+- 다음 단계: Intent가 켜진 것을 확인한 뒤 DEPLOY.md 7단계(`DEPLOY_ENABLED=true`, workflow_dispatch)부터.
+  첫 배포가 healthy면 9단계 Codex 로그인, 실제 분석 한 번, `docs/CHECKLIST.md`.
+- 배포: 아직 한 번도 하지 않았다. `DEPLOY_ENABLED=false`.
 - CI: test(ruff, pytest), image(Docker 빌드 + `deploy/image-check.sh` + `deploy/deploy-check.sh`), deploy(건너뜀).
 
 ## 개발 환경 메모 (Windows 개발 PC)
@@ -134,3 +135,13 @@
   DB 복구 롤백, 문서만 변경 건너뜀을 확인(모두 PASS).
 - 실행한 검증: ruff check, ruff format --check, pytest 180개 통과 (로컬). Actions test, image 통과.
 - 확인 못 함: 서버, 실제 Discord, 실제 Codex가 필요한 모든 항목 (`docs/CHECKLIST.md`).
+
+### 배포 전 수정과 서버 준비 (2027-01-01)
+
+- mock 분석 건너뛰기(SKIPPED, 메시지는 대기 유지), `deploy/bongpal-codex` 시간 제한 래퍼와 sudoers 축소, 운영과 같은
+  codex 인자를 실제 바이너리로 점검, 모든 DB 쓰기를 `db.transaction`으로 통일. Intent가 꺼졌을 때 분명한 오류 로그.
+- 실행한 검증: ruff check, ruff format --check, pytest 186개 통과(로컬, `uv run` 정상 동작). 로컬 Docker에서
+  codex 인자(로그아웃 1, 인자 오류 2)와 시간 초과 뒤 남은 프로세스 0개 확인.
+- 서버: `run-deploy.sh`를 가이드 내용으로 교체(이전 것은 `.bak`), `.env` 필수 값 입력(600, mock), 배포 키가 forced
+  command로 등록된 것 확인, GitHub 시크릿 갱신(호스트 키는 검증된 known_hosts에서). 읽기 전용으로 이름 해석 확인.
+- 확인 못 함: 실제 배포, Codex 로그인과 분석.

@@ -121,7 +121,8 @@ PC$ gh run list --limit 3                # main 최신 커밋의 test, image job
 - 처음에는 `AI_PROVIDER=mock`으로 둔다(9단계에서 codex로 바꾼다). mock에서는 분석을 건너뛰고 메시지를 대기
   상태로 남기므로, codex로 바꾸면 그동안 모인 메시지부터 분석한다.
 - `.env` 내용을 채팅, 이슈, 커밋에 붙여 넣지 않는다.
-- Discord 개발자 포털: Message Content Intent 켜기, Server Members/Presence 끄기. 봇 권한은 View Channels,
+- Discord 개발자 포털 → 봇 앱 → Bot → Privileged Gateway Intents에서 **Message Content Intent를 켠다**.
+  꺼져 있으면 봇이 연결하자마자 종료돼 배포가 실패한다. Server Members/Presence는 끈다. 봇 권한은 View Channels,
   Send Messages, Embed Links, Read Message History. 봇은 지정 서버 외의 서버를 무시한다.
 
 ## 5. 배포 전용 SSH 키
@@ -152,7 +153,7 @@ PC$ gh secret set DEPLOY_HOST --body '<주소>'
 PC$ gh secret set DEPLOY_PORT --body '<포트>'
 PC$ gh secret set DEPLOY_USER --body '<계정>'
 PC$ gh secret set DEPLOY_SSH_KEY < ~/.ssh/bongpal_deploy
-PC$ ssh-keyscan -p <포트> <주소> 2>/dev/null > /tmp/bongpal_known_hosts
+PC$ ssh-keygen -F <주소> | grep -v '^#' > /tmp/bongpal_known_hosts   # 이미 검증한 known_hosts에서 꺼낸다
 PC$ ssh-keygen -lf /tmp/bongpal_known_hosts        # 1단계에서 확인한 지문과 같은지 대조
 PC$ gh secret set DEPLOY_KNOWN_HOSTS < /tmp/bongpal_known_hosts && rm /tmp/bongpal_known_hosts
 ```
