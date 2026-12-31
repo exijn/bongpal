@@ -39,9 +39,13 @@ class ResolutionResult:
     member_role_id: str | None
     admin_role_ids: list[str]
     output_channel_id: str | None
-    collected_channel_ids: list[str]
+    collected_channels: list[ChannelInfo]
     skipped: list[tuple[str, str]]  # (channel_id, 사유)
     problems: list[str]  # 이름 해석 실패(한글, 이름만 - ID/토큰 없음)
+
+    @property
+    def collected_channel_ids(self) -> list[str]:
+        return [c.id for c in self.collected_channels]
 
     @property
     def ok(self) -> bool:
@@ -225,7 +229,7 @@ def build_resolution(
     except NameResolutionError as exc:
         problems.append(str(exc))
 
-    collected_ids: list[str] = []
+    collected_channels: list[ChannelInfo] = []
     skipped_pairs: list[tuple[str, str]] = []
     output_channel_id: str | None = None
 
@@ -245,7 +249,7 @@ def build_resolution(
 
         if output_channel_id is not None:
             collected, skipped = compute_collection_plan(channels, output_channel_id, excluded_ids)
-            collected_ids = [c.id for c in collected]
+            collected_channels = collected
             skipped_pairs = [(c.id, reason) for c, reason in skipped]
 
     return ResolutionResult(
@@ -253,7 +257,7 @@ def build_resolution(
         member_role_id=member_role_id,
         admin_role_ids=admin_role_ids,
         output_channel_id=output_channel_id,
-        collected_channel_ids=collected_ids,
+        collected_channels=collected_channels,
         skipped=skipped_pairs,
         problems=problems,
     )
