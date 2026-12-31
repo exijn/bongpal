@@ -45,6 +45,9 @@ jobs:
       - name: 이미지 점검
         run: bash deploy/image-check.sh bongpal:ci
 
+      - name: 실제 Docker로 배포 스크립트 점검 (정상, 크래시 루프 롤백, 문서만 변경)
+        run: bash deploy/deploy-check.sh
+
   deploy:
     needs: [test, image]
     runs-on: ubuntu-latest
