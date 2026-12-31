@@ -237,6 +237,7 @@ name = "bongpal"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "aiohttp" },
     { name = "apscheduler" },
     { name = "discord-py" },
     { name = "pydantic" },
@@ -252,6 +253,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "aiohttp", specifier = ">=3.10,<4" },
     { name = "apscheduler", specifier = ">=3.10,<4" },
     { name = "discord-py", specifier = ">=2.4,<3" },
     { name = "pydantic", specifier = ">=2.9,<3" },

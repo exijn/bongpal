@@ -9,6 +9,7 @@ dependencies = [
   "apscheduler>=3.10,<4",
   "pydantic>=2.9,<3",
   "pydantic-settings>=2.6,<3",
+  "aiohttp>=3.10,<4",
 ]
 
 [dependency-groups]
