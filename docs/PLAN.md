@@ -146,7 +146,7 @@ Discord 권한은 View Channels, Send Messages, Embed Links, Read Message Histor
 
 완료 조건: 두 번 수집해도 중복이 없다. 중간에 실패하면 체크포인트가 저장된 지점을 넘어가지 않는다. API 조회 실패를 메시지 삭제로 오인하지 않는다. 봇 자신의 메시지와 출력 채널은 제외된다. 채널이 제외되면 즉시 수집을 멈추고 본문을 지운다. 여러 날에 걸친 백필이 메시지를 누락하지 않는다.
 
-### [ ] T4. 업무와 일정 관리
+### [x] T4. 업무와 일정 관리
 
 tasks, 담당자, events, 변경 이력, 근거 메시지, 상태 전이, 수동 수정 보호, 검토 제안(`proposals`,
 `proposal_sources`: 위 "업무 반영" 참고), 실행 이력(`run_log`: 단계, 시작/종료, 오류, 이번에 제외된
@@ -275,6 +275,12 @@ DB와 Codex 인증용 볼륨 분리, SQLite 온라인 백업 스크립트와 복
   변경은 사람이 `/task edit`로 한다.
 - 2026-12-31 결정(T3): 초기 백필은 수집 단계에서 끝까지 저장하고, 분석이 `analyzed_at`과 하루 AI 호출
   횟수(`ai_usage`)로 여러 날에 나눠 오래된 순으로 이어 간다.
+- 2026-12-31 결정(T4): 업무 상태 전이는 PENDING/IN_PROGRESS/BLOCKED 사이 자유, 이 셋에서 COMPLETED와
+  CANCELLED로 갈 수 있고, COMPLETED는 PENDING/IN_PROGRESS로, CANCELLED는 PENDING으로만 재개한다. 일정은
+  SCHEDULED와 CANCELLED 사이만 오간다. 일정에는 담당자가 없으므로 일정 변경은 관리자만 한다(등록은 누구나).
+- 2026-12-31 결정(T4): 사람이 만들거나 고치거나 승인한 필드는 `manual_fields`에 남겨 "사람이 확정한 값"으로
+  본다. 근거가 있는 항목은 근거가 모두 제외된 채널에서 나왔을 때만 숨기고, 근거 없는 수동 항목은 항상 보인다.
+  같은 규칙을 검토 제안 목록과 건수에도 적용한다.
 
 ## 막힌 작업
 

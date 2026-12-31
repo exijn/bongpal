@@ -4,10 +4,10 @@
 
 ## 현재 상태
 
-- 완료: T1, T2, 사전 수정 (a)(b)(c), T3
-- 다음 단계: T4 업무와 일정 관리. `0003_tasks.sql`에 tasks(version 포함), task_assignees, events,
-  item_sources, change_log, proposals, proposal_sources, run_log를 만들고 `bongpal/tasks.py`에 상태 전이,
-  변경 이력, 제안 승인(버전 비교, 조건부 UPDATE), 제외 채널 숨김 조회를 구현한다.
+- 완료: T1, T2, 사전 수정 (a)(b)(c), T3, T4
+- 다음 단계: T5 AI 제안 검증과 반영. `bongpal/ai/schema.py`(Pydantic Action, 평평한 strict 스키마),
+  `ai/provider.py`(Provider 기반 클래스 + MockProvider), `ai/apply.py`(검증기, 신규 자동 등록/제안 저장,
+  중복 방지 키)를 만든다.
 - 배포: `DEPLOY_ENABLED=false`로 고정돼 있다. 서버, Discord 토큰, Codex 로그인 없이 개발 중이다.
   배포 당일에 `docs/DEPLOY.md` 순서대로 한 번에 켠다. 그 전에는 `true`로 바꾸지 않는다.
 
@@ -46,3 +46,13 @@
 - `discord_api.py`: discord.py HTTP 클라이언트로 원시 JSON 조회. `bot.py`: DB 연결, seed, 실시간 이벤트.
 - 실행한 검증: ruff check, ruff format --check, pytest 66개 통과 (로컬).
 - 확인 못 함: 실제 Discord 스레드/포럼 응답 형식, 레이트 리밋, 실시간 이벤트 (CHECKLIST).
+
+### T4 업무와 일정 관리
+
+- `migrations/0003_tasks.sql`: tasks(version, manual_fields, dedupe_key), task_assignees, events, item_sources,
+  change_log, proposals, proposal_sources, run_log.
+- `tasks.py`: 상태 전이 표, 권한(담당자/관리자, AI는 직접 변경 불가), 필드별 변경 이력, version 증가,
+  숨김 조회, 제안 저장(대상 버전 기록)과 승인/반려(조건부 UPDATE, 버전 다르면 STALE).
+- `db.transaction`: BEGIN IMMEDIATE, 중첩 시 바깥 트랜잭션에 합류.
+- 실행한 검증: ruff check, ruff format --check, pytest 89개 통과 (로컬).
+- 확인 못 함: 없음 (DB 로직만 있어 로컬 테스트로 충분).
