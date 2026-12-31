@@ -172,7 +172,7 @@ Pydantic Action 스키마, Mock Provider, 검증기, 반영 로직, 중복 방�
 
 완료 조건: 메시지가 많으면 나눠 분석한다. 메시지 본문은 지시문과 명확히 분리된다. 잡담과 단순 제안은 업무로 만들지 말라는 기준이 예시와 함께 들어 있다.
 
-### [ ] T7. Codex CLI Provider
+### [x] T7. Codex CLI Provider
 
 공식 문서를 다시 확인한 뒤 `codex exec`를 하위 프로세스로 호출한다. 프롬프트는 stdin, 결과는 `--output-schema`와 `-o`로 받는다. `--sandbox read-only`, `--ephemeral`, `--skip-git-repo-check`, `--ignore-user-config`를 쓴다.
 
@@ -292,6 +292,21 @@ DB와 Codex 인증용 볼륨 분리, SQLite 온라인 백업 스크립트와 복
   이미지에 함께 들어가야 해서다. 메시지는 한 줄에 하나씩 JSON으로 인코딩하고 `<`, `>`, `&`를 유니코드
   이스케이프해 데이터 블록을 벗어나지 못하게 한다. 프롬프트 한 개는 60,000자, 메시지 하나는 1,500자로 자른다.
   컨텍스트에는 미완료 업무 80개, 30일 안 일정 40개까지만 넣는다.
+- 2026-12-31 결정(T7): `codex exec` 플래그는 codex-cli 0.180.0의 `--help`와 공식 비대화형 모드 문서로 다시
+  확인했다(`-`로 stdin, `--output-schema`, `-o`, `--sandbox read-only`, `--ephemeral`,
+  `--skip-git-repo-check`, `--ignore-user-config`, 추가로 `--ignore-rules`, `--cd`). 공식 문서에 exit code와
+  오류 문구가 없어 stderr 패턴으로 인증 만료/사용 한도를 구분하고, 못 맞추면 UNAVAILABLE로 본다. 재시도는
+  시간 초과와 잘못된 출력만 한 번 한다. 이미지에는 GitHub 릴리스 바이너리를 버전과 SHA256으로 고정해 넣는다.
+- 2026-12-31 결정(T7) 위험 검토: read-only 샌드박스도 파일은 읽을 수 있다. 같은 사용자로 실행하면 Codex(또는
+  메시지로 조종된 모델이 실행한 명령)가 `/proc/<봇 pid>/environ`의 Discord 토큰, `/data/bongpal.db`의 메시지
+  본문을 읽을 수 있다. 줄인 방법: (1) 별도 OS 사용자 `bongpal-ai`로 실행(`sudo` 규칙은 이 사용자로
+  `/usr/local/bin/codex`만 허용, env_reset). `/proc/<pid>/environ`은 같은 사용자만 읽을 수 있고, `/data`는
+  `bongpal` 전용(0700)이다. 반대로 Codex 인증 폴더는 `bongpal-ai` 전용(0700)이라 봇도 못 읽는다. (2) 환경
+  변수는 허용 목록만 새로 만들어 넘긴다. (3) 작업 디렉터리는 빈 임시 폴더, 프롬프트는 stdin, 끝나면 삭제.
+  (4) stderr는 로그에 남기지 않는다. 남는 위험: 모델은 이미지 안의 누구나 읽을 수 있는 파일(공개 저장소의
+  소스, 시스템 파일)을 읽을 수 있고, 분석할 메시지 본문은 당연히 OpenAI로 보내진다. 결과는 스키마 검증과
+  앱 검증을 거치므로 파일 내용이 그대로 게시되지는 않는다. 컨테이너에서 bubblewrap 샌드박스가 동작하지
+  않으면 분석이 실패하며, 샌드박스를 끄는 쪽으로 자동 전환하지 않는다.
 
 ## 막힌 작업
 

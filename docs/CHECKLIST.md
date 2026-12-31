@@ -25,6 +25,19 @@ Mock으로만 확인했으므로, 배포 당일 `docs/DEPLOY.md` 순서대로 �
 - [ ] 메시지를 수정/삭제하면 DB에 바로 반영된다 (실시간 이벤트).
 - [ ] 초기 백필이 레이트 리밋에 걸려도 오류 없이 끝난다 (discord.py가 대기 처리).
 
+## Codex
+
+- [ ] 이미지 빌드 중 codex 바이너리 SHA256 검사가 통과한다 (서버 아키텍처가 amd64 또는 arm64인지 포함).
+- [ ] `docker compose exec -u bongpal-ai -e HOME=/home/bongpal-ai bongpal codex login --device-auth`로
+      박봉팔 전용 계정에 로그인된다 (DEPLOY.md 참고).
+- [ ] 봇 사용자로 `sudo -n -H -u bongpal-ai /usr/local/bin/codex --version`이 비밀번호 없이 실행된다.
+- [ ] 봇 사용자는 `/home/bongpal-ai/.codex/auth.json`을, `bongpal-ai`는 `/data`와 봇의
+      `/proc/<pid>/environ`을 읽을 수 없다.
+- [ ] `AI_PROVIDER=codex`로 `/sync` 한 번이 성공한다. 컨테이너 안에서 read-only 샌드박스(bubblewrap)가
+      시작되지 않아 실패하면 샌드박스를 끄지 말고 원인을 확인한다(user namespace 허용 여부).
+- [ ] 로그아웃 상태, 사용 한도 상태에서 `/status`에 각각 AUTH, USAGE_LIMIT로 보인다 (stderr 패턴 분류가
+      실제 문구와 맞는지).
+
 ## AI 분석 품질
 
 - [ ] 첫 분석 뒤 `/review`와 브리핑을 보고 잡담/단순 제안이 업무로 등록되지 않았는지 확인한다. 문제가

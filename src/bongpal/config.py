@@ -39,6 +39,11 @@ class Settings(BaseSettings):
     ai_provider: str = "mock"
     ai_timeout_seconds: int = 300
     ai_max_calls_per_day: int = 10
+    # Codex CLI 실행 명령(셸 없이 공백으로 나눔). 운영 이미지는 별도 사용자로 실행하도록
+    # compose.yaml에서 `sudo -n -H -u bongpal-ai /usr/local/bin/codex`로 지정한다.
+    codex_command: str = "codex"
+    codex_home: str = ""  # 비우면 Codex 기본값(실행 사용자의 ~/.codex)
+    codex_model: str = ""
 
     db_path: str = "/data/bongpal.db"
 

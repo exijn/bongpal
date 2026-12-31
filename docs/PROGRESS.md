@@ -4,10 +4,9 @@
 
 ## 현재 상태
 
-- 완료: T1, T2, 사전 수정 (a)(b)(c), T3, T4, T5, T6
-- 다음 단계: T7 Codex CLI Provider. `bongpal/ai/codex.py`에 `codex exec`를 인자 배열, 빈 임시 작업
-  디렉터리, 최소 환경 변수, 시간 제한, 오류 분류, 동시 실행 1개로 호출하는 Provider를 만들고, 가짜
-  codex 실행 파일로 테스트한다. Dockerfile에 codex 바이너리와 별도 OS 사용자(bongpal-ai)를 넣는다.
+- 완료: T1, T2, 사전 수정 (a)(b)(c), T3, T4, T5, T6, T7
+- 다음 단계: T8 명령어, 검토, 채널 관리. `bongpal/commands.py`에 권한 판단과 명령 로직(순수 함수),
+  `bot.py`에 app_commands 등록과 버튼 처리(custom_id `review:approve:<id>`, 재시작 후에도 동작)를 만든다.
 - 배포: `DEPLOY_ENABLED=false`로 고정돼 있다. 서버, Discord 토큰, Codex 로그인 없이 개발 중이다.
   배포 당일에 `docs/DEPLOY.md` 순서대로 한 번에 켠다. 그 전에는 `true`로 바꾸지 않는다.
 
@@ -73,3 +72,15 @@
   구성원(작성자, 멘션, 담당자)/현재 시각(TZ)을 붙인다. 묶음마다 검증용 BatchContext를 만든다.
 - 실행한 검증: ruff check, ruff format --check, pytest 126개 통과 (로컬).
 - 확인 못 함: 실제 Codex 모델이 이 프롬프트로 잡담/제안을 잘 걸러내는지 (배포 후 /review로 확인, CHECKLIST).
+
+### T7 Codex CLI Provider
+
+- `ai/codex.py`: 인자 배열 실행, 빈 임시 작업 폴더, 허용 목록 환경 변수, stdin 프롬프트, `-o` 결과 파일 +
+  스키마 검증, 시간 초과 시 프로세스 그룹 종료, 오류 분류(AUTH/USAGE_LIMIT/TIMEOUT/INVALID_OUTPUT/
+  UNAVAILABLE), 재시도는 TIMEOUT/INVALID_OUTPUT만 1회, asyncio.Lock으로 동시 실행 1개.
+- `ai/provider.create_provider`, 설정 `CODEX_COMMAND`/`CODEX_HOME`/`CODEX_MODEL`.
+- Dockerfile: `bongpal-ai` 사용자, sudo 규칙(codex만), bubblewrap, codex 0.180.0 바이너리(SHA256 고정),
+  `/data` 0700. compose: `codex-home` 볼륨, `CODEX_COMMAND=sudo -n -H -u bongpal-ai ...`.
+- 실행한 검증: ruff check, ruff format --check, pytest 139개 통과 (로컬, 가짜 codex 실행 파일).
+  릴리스 tarball SHA256을 직접 내려받아 대조했다(x86_64).
+- 확인 못 함: Docker 빌드, 컨테이너 안 sudo/bubblewrap 동작, 실제 로그인과 분석 (CHECKLIST).

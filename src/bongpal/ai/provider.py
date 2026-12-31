@@ -63,3 +63,21 @@ class MockProvider(AIProvider):
         if isinstance(result, ProviderError):
             raise result
         return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+
+
+def create_provider(settings) -> AIProvider:
+    """`AI_PROVIDER` 값으로 Provider를 만든다. 모르는 값이면 ValueError(시작 거부)."""
+    name = settings.ai_provider.strip().lower()
+    if name == "mock":
+        return MockProvider()
+    if name == "codex":
+        from bongpal.ai.codex import CodexProvider
+
+        return CodexProvider(
+            command=settings.codex_command,
+            timeout_seconds=settings.ai_timeout_seconds,
+            codex_home=settings.codex_home or None,
+            tz=settings.tz,
+            model=settings.codex_model or None,
+        )
+    raise ValueError(f"알 수 없는 AI_PROVIDER: {settings.ai_provider}")
