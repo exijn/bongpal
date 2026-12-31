@@ -5,13 +5,13 @@ FROM python:3.13-slim
 RUN useradd --create-home --uid 1000 --shell /usr/sbin/nologin bongpal \
     && useradd --create-home --uid 1001 --shell /usr/sbin/nologin bongpal-ai
 
-# sudo: 봇이 codex만 bongpal-ai로 실행하게 한다(아래 sudoers 한 줄). bubblewrap: codex 샌드박스.
+# sudo: 봇이 bongpal-codex(시간 제한을 거는 root 소유 래퍼)만 bongpal-ai로 실행하게 한다. bubblewrap: codex 샌드박스.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends sudo bubblewrap ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && printf '%s\n' \
         'Defaults:bongpal env_reset' \
-        'bongpal ALL=(bongpal-ai) NOPASSWD: /usr/local/bin/codex' \
+        'bongpal ALL=(bongpal-ai) NOPASSWD: /usr/local/bin/bongpal-codex' \
         > /etc/sudoers.d/bongpal-codex \
     && chmod 0440 /etc/sudoers.d/bongpal-codex \
     && visudo -cf /etc/sudoers.d/bongpal-codex
@@ -33,6 +33,8 @@ RUN set -eux; \
     mkdir -p /home/bongpal-ai/.codex; \
     chown bongpal-ai:bongpal-ai /home/bongpal-ai/.codex; \
     chmod 0700 /home/bongpal-ai /home/bongpal-ai/.codex
+
+COPY --chown=root:root --chmod=0755 deploy/bongpal-codex /usr/local/bin/bongpal-codex
 
 COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /uvx /usr/local/bin/
 

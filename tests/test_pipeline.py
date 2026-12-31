@@ -10,7 +10,12 @@ from types import SimpleNamespace
 import pytest
 
 from bongpal import briefing, collector, commands, tasks
-from bongpal.ai.provider import MockProvider, ProviderError, ProviderErrorKind
+from bongpal.ai.provider import (
+    MockProvider,
+    ProviderError,
+    ProviderErrorKind,
+    create_provider,
+)
 from bongpal.pipeline import Pipeline, recover_interrupted, stage_status
 from bongpal.scheduler import Scheduler
 from bongpal.tasks import Actor
@@ -26,6 +31,11 @@ SETTINGS = SimpleNamespace(
     evening_briefing_time="21:30",
 )
 CHANNELS = [ch("out", "briefing"), ch("pub", "잡담")]
+
+
+def quiet() -> MockProvider:
+    """분석은 하지만 제안은 하지 않는 가짜 AI."""
+    return MockProvider(responder=lambda prompt: {"actions": []})
 
 
 class Crash(BaseException):
@@ -83,7 +93,7 @@ def _action(mid: str, title: str) -> dict:
 
 def _make(db, now, provider=None, settings=SETTINGS):
     port = FakePort(db)
-    pipe = Pipeline(db, settings, provider or MockProvider(), port)
+    pipe = Pipeline(db, settings, provider or quiet(), port)
     pipe.clock = lambda: now
     return pipe, port
 
@@ -120,8 +130,53 @@ async def test_full_morning_run_collects_analyzes_applies_and_posts(db, now) -> 
     assert again.done and len(port.posted) == 1 and len(provider.prompts) == 1
 
 
+async def test_production_mock_leaves_messages_pending_for_codex(db, now) -> None:
+    """회귀: AI_PROVIDER=mock이 메시지를 분석 완료로 표시해 Codex가 보지 못했다."""
+    mock = create_provider(SimpleNamespace(ai_provider="mock"))
+    pipe, port = _make(db, now, mock)
+    mid = _seed_message(port, now)
+
+    outcome = await pipe.run_scheduled("morning")
+
+    assert outcome.done and not outcome.analysis_failed
+    assert stage_status(db, "2026-12-01:morning", "analyze") == "SKIPPED"
+    assert mock.prompts == [] and collector.ai_calls_on(db, "2026-12-01") == 0
+    assert [m["id"] for m in collector.pending_messages(db)] == [mid]
+    assert briefing.FAILURE_NOTICE not in port.posted[0]
+    assert "꺼져" in (await pipe.sync_reply()).text
+
+    pipe.provider = MockProvider(responses=[_action(mid, "포스터 만들기")])  # Codex로 전환
+    pipe.clock = lambda: now + timedelta(minutes=5)
+    assert "마쳤어요" in (await pipe.sync_reply()).text
+    assert [t.title for t in tasks.list_tasks(db)] == ["포스터 만들기"]
+    assert collector.pending_messages(db) == []
+
+
+async def test_apply_failure_rolls_back_analyzed_mark(db, now, monkeypatch) -> None:
+    """회귀: mark_analyzed가 바깥 트랜잭션을 먼저 커밋하면 업무 반영과 표시가 어긋난다."""
+    original = collector.mark_analyzed
+
+    def then_fail(*args):
+        original(*args)
+        raise RuntimeError("반영 중 오류")
+
+    seen = {}
+    provider = MockProvider(responder=lambda p: _action(seen["mid"], "포스터 만들기"))
+    pipe, port = _make(db, now, provider)
+    seen["mid"] = _seed_message(port, now)
+    monkeypatch.setattr(collector, "mark_analyzed", then_fail)
+    first = await pipe.run_scheduled("morning")
+
+    assert first.failed_stage == "apply"
+    assert tasks.list_tasks(db) == [] and len(collector.pending_messages(db)) == 1
+
+    monkeypatch.setattr(collector, "mark_analyzed", original)
+    assert (await pipe.run_scheduled("morning")).done
+    assert len(tasks.list_tasks(db)) == 1 and len(provider.prompts) == 1
+
+
 async def test_post_failure_retry_does_not_call_ai_again(db, now) -> None:
-    provider = MockProvider()
+    provider = quiet()
     pipe, port = _make(db, now, provider)
     _seed_message(port, now)
     port.fail_posts = 1
@@ -145,7 +200,7 @@ async def test_crash_after_post_before_record_does_not_duplicate(db, now) -> Non
     assert stage_status(db, "2026-12-01:morning", "post") == "RUNNING"
 
     # 재시작: 새 파이프라인(새 잠금), 중단 기록 정리 후 이어서 실행
-    restarted = Pipeline(db, SETTINGS, MockProvider(), port)
+    restarted = Pipeline(db, SETTINGS, quiet(), port)
     restarted.clock = lambda: now
     assert recover_interrupted(db, now) == 1
     outcome = await restarted.run_scheduled("morning")
@@ -159,7 +214,7 @@ async def test_crash_mid_run_leaves_no_permanent_lock(db, now) -> None:
         async def analyze(self, prompt: str) -> str:
             raise Crash()
 
-    pipe, port = _make(db, now, CrashingProvider())
+    pipe, port = _make(db, now, CrashingProvider(responses=[]))
     _seed_message(port, now)
     with pytest.raises(Crash):
         await pipe.run_scheduled("morning")
@@ -167,7 +222,7 @@ async def test_crash_mid_run_leaves_no_permanent_lock(db, now) -> None:
 
     recover_interrupted(db, now)
     assert db.execute("SELECT COUNT(*) FROM run_log WHERE status = 'RUNNING'").fetchone()[0] == 0
-    pipe.provider = MockProvider()
+    pipe.provider = quiet()
     assert (await pipe.run_scheduled("morning")).done
 
 
@@ -192,7 +247,7 @@ async def test_ai_failure_briefs_from_existing_db_with_notice(db, now) -> None:
 
 async def test_ai_budget_spreads_backfill_over_days(db, now) -> None:
     settings = SimpleNamespace(**{**vars(SETTINGS), "ai_max_calls_per_day": 1})
-    provider = MockProvider()
+    provider = quiet()
     pipe, port = _make(db, now, provider, settings)
     for i in range(400):
         at = days_ago(now, 10) + timedelta(minutes=i)
@@ -218,7 +273,7 @@ async def test_sync_and_scheduled_runs_do_not_overlap(db, now) -> None:
             await gate.wait()
             return await super().analyze(prompt)
 
-    pipe, port = _make(db, now, SlowProvider())
+    pipe, port = _make(db, now, SlowProvider(responses=[]))
     _seed_message(port, now)
     running = asyncio.create_task(pipe.run_scheduled("morning"))
     await asyncio.sleep(0.05)

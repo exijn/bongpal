@@ -118,7 +118,8 @@ PC$ gh run list --limit 3                # main 최신 커밋의 test, image job
 - 필수: `DISCORD_BOT_TOKEN`, `SERVER`(길드 이름), `MEMBER_ROLE`(학생회 역할 이름, 전원이면 `everyone`),
   `ADMIN_ROLES`(쉼표), `OUTPUT_CHANNEL`(출력 채널 이름의 일부).
 - `EXCLUDED_CHANNELS`는 **최초 실행 때 한 번만** DB에 들어간다. 이후 변경은 `/channel exclude|include`로 한다.
-- 처음에는 `AI_PROVIDER=mock`으로 둔다(9단계에서 codex로 바꾼다).
+- 처음에는 `AI_PROVIDER=mock`으로 둔다(9단계에서 codex로 바꾼다). mock에서는 분석을 건너뛰고 메시지를 대기
+  상태로 남기므로, codex로 바꾸면 그동안 모인 메시지부터 분석한다.
 - `.env` 내용을 채팅, 이슈, 커밋에 붙여 넣지 않는다.
 - Discord 개발자 포털: Message Content Intent 켜기, Server Members/Presence 끄기. 봇 권한은 View Channels,
   Send Messages, Embed Links, Read Message History. 봇은 지정 서버 외의 서버를 무시한다.
@@ -187,7 +188,7 @@ PC$ gh run watch $(gh run list --workflow ci.yml --limit 1 --json databaseId -q 
 서버$ cd ~/bongpal/app
 서버$ docker compose exec -u bongpal-ai -e HOME=/home/bongpal-ai bongpal codex login --device-auth
 서버$ docker compose exec -u bongpal-ai -e HOME=/home/bongpal-ai bongpal codex login status
-서버$ docker compose exec bongpal sudo -n -H -u bongpal-ai /usr/local/bin/codex --version   # 봇 사용자 경로 확인
+서버$ docker compose exec bongpal sudo -n -H -u bongpal-ai /usr/local/bin/bongpal-codex 20 exec --help >/dev/null && echo OK   # 봇 사용자 경로 확인
 ```
 
 그다음 `.env`에서 `AI_PROVIDER=codex`로 바꾸고 컨테이너를 다시 만든다(코드 배포가 아니라 설정 적용).

@@ -21,6 +21,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from bongpal.db import transaction
 from bongpal.discord_api import DiscordFetchError
 from bongpal.guild import ChannelInfo, ResolutionResult, match_exclusion_names
 from bongpal.timeutil import iso, parse_iso, snowflake_from_time
@@ -63,7 +64,7 @@ def seed_exclusions(
     matched, missing = match_exclusion_names(names, channels)
     if missing:
         return missing
-    with conn:
+    with transaction(conn):
         for c in matched:
             conn.execute(
                 "INSERT OR IGNORE INTO channel_exclusions"
@@ -82,7 +83,7 @@ def excluded_ids(conn: sqlite3.Connection) -> set[str]:
 def add_exclusion(
     conn: sqlite3.Connection, channel: ChannelInfo, actor_id: str, now: datetime
 ) -> bool:
-    with conn:
+    with transaction(conn):
         cur = conn.execute(
             "INSERT OR IGNORE INTO channel_exclusions"
             " (target_id, target_kind, name, reason, source, created_at)"
@@ -99,7 +100,7 @@ def add_exclusion(
 
 
 def remove_exclusion(conn: sqlite3.Connection, target_id: str) -> bool:
-    with conn:
+    with transaction(conn):
         cur = conn.execute("DELETE FROM channel_exclusions WHERE target_id = ?", (target_id,))
     return cur.rowcount == 1
 
@@ -129,7 +130,7 @@ def _purge_top_channel(conn: sqlite3.Connection, top_id: str, reason: str, now: 
 
 def exclude_now(conn: sqlite3.Connection, top_id: str, reason: str, now: datetime) -> None:
     """채널을 즉시 제외한다: 수집 중단 + 본문 삭제. `/channel exclude`도 이 함수를 쓴다."""
-    with conn:
+    with transaction(conn):
         _purge_top_channel(conn, top_id, reason, now)
 
 
@@ -146,7 +147,7 @@ def sync_sources(
     by_id = {c.id: c for c in resolution.channels}
 
     newly_excluded: list[tuple[str, str]] = []
-    with conn:
+    with transaction(conn):
         active_tops = {
             row[0]
             for row in conn.execute(
@@ -230,7 +231,7 @@ async def sync_threads(
         except DiscordFetchError as exc:
             stats.errors.append(f"보관 스레드 조회 실패 ({top_id}): {exc}")
 
-    with conn:
+    with transaction(conn):
         for tid, t in threads.items():
             parent = str(t.get("parent_id") or "")
             if parent not in tops:
@@ -288,7 +289,7 @@ def store_page(
         return 0
     stored = 0
     last_id = max(int(m["id"]) for m in page)
-    with conn:
+    with transaction(conn):
         for raw in page:
             if not _should_store(raw, bot_user_id):
                 continue
@@ -381,7 +382,7 @@ async def rescan_source(
 
     if not _is_active(conn, source_id):
         return
-    with conn:
+    with transaction(conn):
         stored = conn.execute(
             "SELECT id, content, edited_at FROM messages WHERE source_id = ?"
             " AND CAST(id AS INTEGER) > ? AND CAST(id AS INTEGER) <= ? AND deleted_at IS NULL",
@@ -410,7 +411,7 @@ async def rescan_source(
 
 def purge_retention(conn: sqlite3.Connection, now: datetime, retention_days: int) -> int:
     cutoff = iso(now - timedelta(days=retention_days))
-    with conn:
+    with transaction(conn):
         cur = conn.execute(
             "UPDATE messages SET content = NULL, purged_reason = 'RETENTION'"
             " WHERE content IS NOT NULL AND created_at < ?",
@@ -427,7 +428,7 @@ def apply_realtime_edit(
 ) -> bool:
     if content is None:
         return False
-    with conn:
+    with transaction(conn):
         cur = conn.execute(
             "UPDATE messages SET content = ?, edited_at = ?"
             " WHERE id = ? AND content IS NOT NULL AND deleted_at IS NULL",
@@ -437,7 +438,7 @@ def apply_realtime_edit(
 
 
 def apply_realtime_delete(conn: sqlite3.Connection, message_ids: list[str], now: datetime) -> int:
-    with conn:
+    with transaction(conn):
         count = 0
         for mid in message_ids:
             cur = conn.execute(
@@ -510,7 +511,7 @@ def pending_announcements(conn: sqlite3.Connection) -> list[sqlite3.Row]:
 
 
 def mark_announced(conn: sqlite3.Connection, source_ids: list[str]) -> None:
-    with conn:
+    with transaction(conn):
         conn.executemany(
             "UPDATE sources SET announce_pending = 0 WHERE id = ?", [(s,) for s in source_ids]
         )
@@ -529,7 +530,7 @@ def pending_messages(conn: sqlite3.Connection, limit: int | None = None) -> list
 
 
 def mark_analyzed(conn: sqlite3.Connection, message_ids: list[str], now: datetime) -> None:
-    with conn:
+    with transaction(conn):
         conn.executemany(
             "UPDATE messages SET analyzed_at = ? WHERE id = ?",
             [(iso(now), mid) for mid in message_ids],
@@ -542,7 +543,7 @@ def ai_calls_on(conn: sqlite3.Connection, day: str) -> int:
 
 
 def record_ai_call(conn: sqlite3.Connection, day: str) -> None:
-    with conn:
+    with transaction(conn):
         conn.execute(
             "INSERT INTO ai_usage (day, calls) VALUES (?, 1)"
             " ON CONFLICT(day) DO UPDATE SET calls = calls + 1",

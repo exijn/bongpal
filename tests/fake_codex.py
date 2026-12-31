@@ -42,6 +42,8 @@ if mode == "usage":
 if mode == "timeout":
     time.sleep(30)
     sys.exit(0)
+if mode == "wrapper_timeout":  # deploy/bongpal-codex가 시간 초과로 끝낼 때의 종료 코드
+    sys.exit(124)
 if mode == "invalid":
     Path(out).write_text("이건 JSON이 아님", encoding="utf-8")
     sys.exit(0)

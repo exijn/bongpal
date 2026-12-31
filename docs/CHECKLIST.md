@@ -63,11 +63,11 @@ Mock으로만 확인했고, Docker 관련은 GitHub Actions 러너에서 확인�
 - [ ] 이미지 빌드 중 codex 바이너리 SHA256 검사가 서버 아키텍처(amd64/arm64)에서 통과한다. (러너: amd64 통과)
 - [ ] `docker compose exec -u bongpal-ai -e HOME=/home/bongpal-ai bongpal codex login --device-auth`로
       박봉팔 전용 계정에 로그인된다.
-- [ ] 봇 사용자로 `sudo -n -H -u bongpal-ai /usr/local/bin/codex --version`이 실행된다. (러너: 통과)
+- [ ] 봇 사용자로 `sudo -n -H -u bongpal-ai /usr/local/bin/bongpal-codex 20 exec --help`가 실행된다.
 - [ ] 봇 사용자는 Codex 인증 폴더를, `bongpal-ai`는 `/data`와 봇의 `/proc/<pid>/environ`을 읽을 수 없다.
       (러너: 통과. 서버에서도 같은 이미지라 같아야 한다)
 - [ ] `AI_PROVIDER=codex`로 `/sync` 한 번이 성공한다.
-- [ ] 서버에서 `docker compose exec bongpal sudo -n -H -u bongpal-ai /usr/local/bin/codex sandbox -- /bin/true`
+- [ ] 서버에서 `docker compose exec -u bongpal-ai -e HOME=/home/bongpal-ai bongpal codex sandbox -- /bin/true`
       결과를 본다. 러너에서는 "bwrap: No permissions to create a new namespace"로 실패했다(비특권 user
       namespace 차단). 분석은 명령 실행이 필요 없어 그래도 될 수 있다. 샌드박스를 살리려고 컨테이너 보안 옵션을
       풀지 말고, 결과를 보고 다시 정한다.

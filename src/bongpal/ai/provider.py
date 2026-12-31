@@ -32,6 +32,8 @@ class ProviderError(Exception):
 
 class AIProvider:
     name = "base"
+    # False면 파이프라인이 분석을 건너뛰고 메시지를 대기 상태로 남긴다.
+    can_analyze = True
 
     async def analyze(self, prompt: str) -> str:
         """프롬프트를 보내고 스키마에 맞춘 JSON 문자열을 돌려준다."""
@@ -39,7 +41,11 @@ class AIProvider:
 
 
 class MockProvider(AIProvider):
-    """테스트와 CI, 그리고 AI_PROVIDER=mock 운영용. 기본은 아무 제안도 하지 않는다."""
+    """테스트와 CI, 그리고 AI_PROVIDER=mock 운영용.
+
+    테스트가 응답을 주입했을 때만 분석한다. 운영의 mock은 분석하지 않는다. 빈 응답을 돌려주면
+    메시지가 "분석 완료"로 표시돼 나중에 켠 Codex가 보지 못하기 때문이다.
+    """
 
     name = "mock"
 
@@ -48,6 +54,7 @@ class MockProvider(AIProvider):
         responses: list[str | dict | ProviderError] | None = None,
         responder: Callable[[str], str | dict] | None = None,
     ) -> None:
+        self.can_analyze = responses is not None or responder is not None
         self.responses = list(responses or [])
         self.responder = responder
         self.prompts: list[str] = []

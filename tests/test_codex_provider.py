@@ -162,10 +162,27 @@ def test_error_messages_do_not_contain_stderr_or_prompt() -> None:
 
 
 def test_command_string_is_split_without_shell() -> None:
-    provider = CodexProvider(command="sudo -n -H -u bongpal-ai /usr/local/bin/codex")
+    provider = CodexProvider(
+        command="sudo -n -H -u bongpal-ai /usr/local/bin/bongpal-codex {timeout}"
+    )
     argv = provider.build_argv("/tmp/w", "/tmp/o/result.json")
-    assert argv[:6] == ["sudo", "-n", "-H", "-u", "bongpal-ai", "/usr/local/bin/codex"]
-    assert argv[6] == "exec"
+    assert argv[:6] == ["sudo", "-n", "-H", "-u", "bongpal-ai", "/usr/local/bin/bongpal-codex"]
+    assert argv[6:8] == ["300", "exec"]  # 래퍼가 bongpal-ai 쪽에서 시간 제한을 건다
+
+
+def test_inner_timeout_is_whole_seconds_and_fires_before_outer() -> None:
+    provider = CodexProvider(command="wrapper {timeout}", timeout_seconds=1.2)
+    assert provider.command == ["wrapper", "2"]
+    assert provider.outer_timeout > 2 + 5  # 래퍼의 강제 종료 대기(5초)보다 늦다
+    assert CodexProvider(command="codex", timeout_seconds=3).outer_timeout == 3
+
+
+async def test_wrapper_timeout_exit_code_is_classified_as_timeout(fake) -> None:
+    make, records = fake
+    with pytest.raises(ProviderError) as exc_info:
+        await make("wrapper_timeout").analyze("p")
+    assert exc_info.value.kind == ProviderErrorKind.TIMEOUT
+    assert len(records()) == 2
 
 
 def test_create_provider_from_settings() -> None:
@@ -175,7 +192,7 @@ def test_create_provider_from_settings() -> None:
 
     base = {
         "ai_timeout_seconds": 300,
-        "codex_command": "sudo -n -H -u bongpal-ai /usr/local/bin/codex",
+        "codex_command": "sudo -n -H -u bongpal-ai /usr/local/bin/bongpal-codex {timeout}",
         "codex_home": "",
         "tz": "Asia/Seoul",
         "codex_model": "",

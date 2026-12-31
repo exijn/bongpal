@@ -1,0 +1,35 @@
+#!/bin/sh
+# bongpal-ai로 codex exec를 실행하고 시간 제한을 이 사용자 안에서 강제한다.
+#
+#   sudo -n -H -u bongpal-ai /usr/local/bin/bongpal-codex <초> exec <codex exec 인자...>
+#
+# 봇(bongpal)은 다른 사용자(bongpal-ai)의 프로세스를 죽일 수 없다. 그래서 시간 제한은 여기서 건다.
+# sudoers는 이 파일만 허용한다. root 소유라 봇과 bongpal-ai는 고칠 수 없다.
+# 시간 초과면 bongpal-ai의 남은 프로세스를 모두 정리하고 124로 끝난다.
+set -u
+
+CODEX=/usr/local/bin/codex
+KILL_AFTER=5
+TIMED_OUT=124
+BAD_CALL=64
+
+limit="${1:-}"
+case "$limit" in
+  '' | 0* | *[!0-9]* | ?????*) echo "bongpal-codex: 시간 제한은 1~9999초 정수" >&2; exit "$BAD_CALL" ;;
+esac
+shift
+[ "${1:-}" = "exec" ] || { echo "bongpal-codex: exec만 허용" >&2; exit "$BAD_CALL"; }
+
+started="$(date +%s)"
+timeout -k "$KILL_AFTER" "$limit" "$CODEX" "$@"
+rc=$?
+
+# timeout은 제한 시간이 지나면 124, -k로 강제 종료하면 137로 끝난다. 137은 메모리 부족 등으로도
+# 나오므로 실제로 제한 시간이 지났을 때만 시간 초과로 본다.
+if [ "$rc" -eq 124 ] || { [ "$rc" -eq 137 ] && [ $(($(date +%s) - started)) -ge "$limit" ]; }; then
+  # codex가 새 세션으로 띄운 자식은 timeout의 프로세스 그룹 밖에 있다. kill -1은 이 사용자가
+  # 신호를 보낼 수 있는 모든 프로세스에 보내고 이 셸 자신은 빠진다. 동시에 하나만 실행한다.
+  kill -KILL -1 2>/dev/null
+  exit "$TIMED_OUT"
+fi
+exit "$rc"

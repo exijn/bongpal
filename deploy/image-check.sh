@@ -12,14 +12,85 @@ run() { docker run --rm --entrypoint "" "$@"; }
 echo "== 사용자와 도구"
 [ "$(run "$IMAGE" id -un)" = "bongpal" ] && pass "기본 사용자는 bongpal" || fail "기본 사용자가 bongpal이 아님"
 run "$IMAGE" codex --version >/dev/null && pass "codex 실행 파일" || fail "codex 실행 파일 없음"
-run "$IMAGE" sudo -n -H -u bongpal-ai /usr/local/bin/codex --version >/dev/null \
-  && pass "bongpal은 codex만 bongpal-ai로 실행할 수 있다" || fail "sudo로 codex 실행 실패"
 
 echo "== sudo 규칙이 좁은지"
 run "$IMAGE" sudo -n -u bongpal-ai /bin/sh -c true 2>/dev/null \
   && fail "bongpal-ai로 셸 실행이 허용됨" || pass "bongpal-ai로 다른 명령은 거부"
-run "$IMAGE" sudo -n -u root /usr/local/bin/codex --version 2>/dev/null \
+run "$IMAGE" sudo -n -u bongpal-ai /usr/local/bin/codex --version 2>/dev/null \
+  && fail "시간 제한 래퍼 없이 codex 실행이 허용됨" || pass "codex 직접 실행은 거부"
+run "$IMAGE" sudo -n -u root /usr/local/bin/bongpal-codex 5 exec --help 2>/dev/null \
   && fail "root로 실행이 허용됨" || pass "root로는 거부"
+run "$IMAGE" sudo -n -H -u bongpal-ai /usr/local/bin/bongpal-codex 20 exec --help >/dev/null \
+  && pass "래퍼로 codex exec 실행" || fail "래퍼로 codex exec 실행 실패"
+for bad in "5 login" "0 exec" "abc exec" "exec"; do
+  # shellcheck disable=SC2086
+  rc=0; run "$IMAGE" sudo -n -H -u bongpal-ai /usr/local/bin/bongpal-codex $bad 2>/dev/null || rc=$?
+  [ "$rc" -eq 64 ] && pass "래퍼가 '$bad' 거부" || fail "래퍼가 '$bad'를 거부하지 않음 ($rc)"
+done
+[ "$(run "$IMAGE" stat -c '%U:%a' /usr/local/bin/bongpal-codex)" = "root:755" ] \
+  && pass "래퍼는 root 소유, 쓰기 불가" || fail "래퍼 소유자/권한 이상"
+
+CODEX_COMMAND="$(sed -n 's/^ *CODEX_COMMAND: "\(.*\)"$/\1/p' compose.yaml)"
+echo "== 운영과 같은 codex exec 인자를 고정한 바이너리가 받아들이는지 (로그인 없음)"
+if docker run --rm -i --entrypoint "" -e CODEX_COMMAND="$CODEX_COMMAND" "$IMAGE" python - <<'PY'
+import os, subprocess, sys, tempfile
+from bongpal.ai.codex import CodexProvider, classify_failure
+
+work, out = tempfile.mkdtemp(), tempfile.mkdtemp()
+os.chmod(work, 0o711)
+os.chmod(out, 0o733)
+ok = True
+for model in (None, "some-model"):
+    p = CodexProvider(command=os.environ["CODEX_COMMAND"], timeout_seconds=30, model=model)
+    argv = p.build_argv(work, out + "/result.json")
+    r = subprocess.run(argv, input=b"x", capture_output=True, cwd=work)
+    err = r.stderr.decode("utf-8", "replace")
+    print(f"  | model={model} rc={r.returncode} {err.strip()[:200]}")
+    # 로그인이 없으므로 "로그인 필요"로 끝나야 정상이다. 인자 오류는 종료 코드 2다.
+    ok = ok and r.returncode == 1 and classify_failure(1, err) == "AUTH"
+bad = subprocess.run([*argv[:-1], "--no-such-flag", "-"], input=b"x", capture_output=True, cwd=work)
+print(f"  | 없는 플래그 rc={bad.returncode}")
+sys.exit(0 if ok and bad.returncode == 2 else 1)
+PY
+then pass "codex 인자"; else fail "codex가 인자를 거부하거나 로그인 오류가 아닌 이유로 실패"; fi
+
+echo "== 시간 초과 뒤 bongpal-ai 프로세스가 남지 않는지"
+fakedir="$(mktemp -d)"
+cid="$(docker run -d --init --entrypoint "" -e CODEX_COMMAND="$CODEX_COMMAND" "$IMAGE" sleep 300)"
+docker exec -i -u root "$cid" sh -c 'cat >/usr/local/bin/codex && chmod 755 /usr/local/bin/codex' <<'EOF'
+#!/bin/sh
+# TERM을 무시하고, 다른 세션에도 TERM을 무시하는 자식을 남기는 최악의 codex
+trap '' TERM
+echo started >>/tmp/fake-codex-started
+setsid sh -c 'trap "" TERM; while :; do sleep 100; done' &
+while :; do sleep 100; done
+EOF
+ai_procs() { docker exec "$cid" sh -c "grep -lsE '^Uid:[[:space:]]+1001' /proc/[0-9]*/status | wc -l"; }
+docker exec -i "$cid" python - <<'PY' >"$fakedir/result" 2>/dev/null &
+import asyncio, os
+from bongpal.ai.codex import CodexProvider
+from bongpal.ai.provider import ProviderError
+
+p = CodexProvider(command=os.environ["CODEX_COMMAND"], timeout_seconds=4)
+try:
+    asyncio.run(p.analyze("x"))
+    print("NO_ERROR")
+except ProviderError as exc:
+    print(exc.kind)
+PY
+runner=$!
+sleep 3
+during="$(ai_procs)"
+wait "$runner" || true
+after="$(ai_procs)"
+starts="$(docker exec "$cid" sh -c 'wc -l </tmp/fake-codex-started')"
+echo "  | 실행 중 ${during}개, 종료 후 ${after}개, 실행 횟수 ${starts}, 결과 $(cat "$fakedir/result")"
+[ "$during" -ge 4 ] && pass "실행 중에는 프로세스가 보인다(점검 자체 확인)" || fail "가짜 codex가 실행되지 않음"
+[ "$after" -eq 0 ] && pass "시간 초과 뒤 남은 프로세스 없음" || fail "시간 초과 뒤 프로세스가 남음"
+[ "$(cat "$fakedir/result")" = "TIMEOUT" ] && [ "$starts" -eq 2 ] \
+  && pass "TIMEOUT으로 분류하고 한 번 재시도" || fail "시간 초과 분류 이상"
+docker rm -f "$cid" >/dev/null
+rm -rf "$fakedir"
 
 echo "== 파일 분리"
 run "$IMAGE" ls /home/bongpal-ai/.codex 2>/dev/null \
@@ -118,7 +189,7 @@ unset COMPOSE_PROJECT_NAME
 rm -rf "$tmpd"
 
 echo "== (참고) 컨테이너 안 Codex 샌드박스"
-if sandbox_out="$(run "$IMAGE" sudo -n -H -u bongpal-ai /usr/local/bin/codex sandbox -- /bin/true 2>&1)"; then
+if sandbox_out="$(run --user bongpal-ai -e HOME=/home/bongpal-ai "$IMAGE" codex sandbox -- /bin/true 2>&1)"; then
   echo "INFO: CI 러너에서 codex 샌드박스가 시작됨"
 else
   echo "WARN: CI 러너에서 codex 샌드박스가 시작되지 않음. 서버에서 다시 확인해야 한다 (CHECKLIST)."

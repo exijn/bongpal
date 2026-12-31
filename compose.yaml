@@ -11,7 +11,7 @@ services:
       - .env
     environment:
       # Codex는 별도 OS 사용자(bongpal-ai)로 실행한다. .env 값보다 우선한다.
-      CODEX_COMMAND: "sudo -n -H -u bongpal-ai /usr/local/bin/codex"
+      CODEX_COMMAND: "sudo -n -H -u bongpal-ai /usr/local/bin/bongpal-codex {timeout}"
       CODEX_HOME: ""
       DB_PATH: /data/bongpal.db
     volumes:

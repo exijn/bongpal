@@ -7,9 +7,12 @@
   `-o` 파일로 받는다.
 - 작업 디렉터리는 매번 새로 만든 빈 임시 폴더다.
 - 환경 변수는 허용 목록에 있는 것만 넘긴다. Discord 토큰은 절대 넘기지 않는다.
-- 운영에서는 `CODEX_COMMAND`로 `sudo -n -H -u bongpal-ai /usr/local/bin/codex`를 써서
-  별도 OS 사용자로 실행한다. 그 사용자는 봇의 `/proc/<pid>/environ`, DB, 봇 파일을 읽을 수
+- 운영에서는 `CODEX_COMMAND`로 `sudo -n -H -u bongpal-ai /usr/local/bin/bongpal-codex {timeout}`을
+  써서 별도 OS 사용자로 실행한다. 그 사용자는 봇의 `/proc/<pid>/environ`, DB, 봇 파일을 읽을 수
   없다(결정 기록 참고).
+- 봇은 다른 사용자의 프로세스를 죽일 수 없으므로 시간 제한은 `bongpal-codex`(deploy/)가 그 사용자
+  안에서 강제하고 종료 코드 124로 알린다. 명령에 `{timeout}`이 있으면 초 단위 제한으로 바꾸고, 봇 쪽
+  제한은 그보다 늦게 도는 보조 수단으로만 쓴다.
 - 동시에 하나만 실행한다.
 - stderr에는 프롬프트가 섞일 수 있으므로 로그에 남기지 않고, 오류 분류에만 쓴다.
 """
@@ -19,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -36,6 +40,10 @@ logger = logging.getLogger("bongpal.ai.codex")
 
 SAFE_PATH = "/usr/local/bin:/usr/bin:/bin"
 MAX_ATTEMPTS = 2
+TIMEOUT_PLACEHOLDER = "{timeout}"
+TIMEOUT_EXIT_CODE = 124  # deploy/bongpal-codex가 시간 초과로 끝낼 때
+OUTER_MARGIN_SECONDS = 30  # 안쪽 제한(+ 강제 종료 대기)이 먼저 끝나도록 봇 쪽 제한에 더하는 여유
+KILL_WAIT_SECONDS = 10
 
 # 공식 문서에 exit code와 오류 문구가 정해져 있지 않아 stderr 패턴으로 분류한다.
 # 못 맞추면 UNAVAILABLE.
@@ -88,8 +96,12 @@ class CodexProvider(AIProvider):
         schema_path: Path = SCHEMA_PATH,
         model: str | None = None,
     ) -> None:
-        self.command = shlex.split(command) if isinstance(command, str) else list(command)
+        parts = shlex.split(command) if isinstance(command, str) else list(command)
+        inner_timeout = TIMEOUT_PLACEHOLDER in parts
+        limit = str(max(1, math.ceil(timeout_seconds)))
+        self.command = [limit if p == TIMEOUT_PLACEHOLDER else p for p in parts]
         self.timeout_seconds = timeout_seconds
+        self.outer_timeout = timeout_seconds + (OUTER_MARGIN_SECONDS if inner_timeout else 0)
         self.codex_home = codex_home or None
         self.tz = tz
         self.schema_path = schema_path
@@ -161,13 +173,18 @@ class CodexProvider(AIProvider):
 
             try:
                 _, stderr = await asyncio.wait_for(
-                    proc.communicate(prompt.encode("utf-8")), timeout=self.timeout_seconds
+                    proc.communicate(prompt.encode("utf-8")), timeout=self.outer_timeout
                 )
             except TimeoutError:
                 self._kill(proc)
-                await proc.wait()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=KILL_WAIT_SECONDS)
+                except TimeoutError:
+                    logger.error("Codex 프로세스가 강제 종료되지 않음")
                 raise ProviderError(ProviderErrorKind.TIMEOUT, "시간 초과") from None
 
+            if proc.returncode == TIMEOUT_EXIT_CODE:
+                raise ProviderError(ProviderErrorKind.TIMEOUT, "시간 초과")
             if proc.returncode != 0:
                 kind = classify_failure(proc.returncode, stderr.decode("utf-8", "replace"))
                 raise ProviderError(kind, f"종료 코드 {proc.returncode}")
@@ -192,5 +209,5 @@ class CodexProvider(AIProvider):
                 os.killpg(proc.pid, signal.SIGKILL)
             else:
                 proc.kill()
-        except ProcessLookupError:
-            pass
+        except (ProcessLookupError, PermissionError):
+            pass  # sudo가 root로 떠 있으면 봇이 죽일 수 없다. 안쪽 제한이 정리한다.

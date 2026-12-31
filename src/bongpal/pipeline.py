@@ -327,6 +327,10 @@ class Pipeline:
                 if stage == "collect":
                     excluded, detail = await self._collect(run_key)
                 elif stage == "analyze":
+                    if not self.provider.can_analyze:
+                        # AI_PROVIDER=mock: 메시지를 대기 상태로 남겨 나중에 Codex가 분석하게 한다.
+                        _finish_stage(self.conn, log_id, "SKIPPED", self.now())
+                        continue
                     detail = await self._analyze(run_key)
                 elif stage == "apply":
                     detail = self._apply()
@@ -380,6 +384,8 @@ class Pipeline:
             return Reply("다른 실행이 진행 중이에요. 잠시 뒤 다시 해 주세요.")
         if outcome.analysis_failed:
             return Reply("수집은 했지만 분석 중 문제가 있었어요. `/status`로 확인해 주세요.")
+        if not self.provider.can_analyze:
+            return Reply("수집을 마쳤어요. AI 분석은 꺼져 있어 메시지를 대기 상태로 두었어요.")
         return Reply("수집과 분석을 마쳤어요. `/todo`, `/review`로 확인해 주세요.")
 
     def attempts(self, run_key: str) -> int:
