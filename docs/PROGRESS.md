@@ -4,10 +4,10 @@
 
 ## 현재 상태
 
-- 완료: T1, T2, 사전 수정 (a)(b)(c), T3, T4, T5, T6, T7, T8, T9
-- 다음 단계: T10 스케줄러와 실패 복구. `bongpal/pipeline.py`에 단계별(collect/analyze/apply/post) run_log 기록,
-  분석 결과 저장(게시만 실패하면 AI 재호출 없음), 게시 전 표식 확인, asyncio 잠금, 재시작 시 RUNNING 정리,
-  APScheduler 연결, /sync 연결을 만든다.
+- 완료: T1, T2, 사전 수정 (a)(b)(c), T3, T4, T5, T6, T7, T8, T9, T10
+- 다음 단계: T11 운영 준비. CI에 Docker 이미지 빌드/점검 job 추가(서버 없이 Dockerfile 검증), 백업 명령
+  (`python -m bongpal.dbtool`)과 복구 절차, README(설정, Codex 로그인, 실행, 백업, 복구, 문제 해결),
+  `docs/DEPLOY.md`를 한 번에 배포하는 순서 가이드로 다시 쓴다.
 - 배포: `DEPLOY_ENABLED=false`로 고정돼 있다. 서버, Discord 토큰, Codex 로그인 없이 개발 중이다.
   배포 당일에 `docs/DEPLOY.md` 순서대로 한 번에 켠다. 그 전에는 `true`로 바꾸지 않는다.
 
@@ -101,3 +101,13 @@
   새 채널 1회 안내, 분석 실패 안내(세부 내용 없음), 이미 게시된 조각 찾기(`find_posted`).
 - 실행한 검증: ruff check, ruff format --check, pytest 169개 통과 (로컬).
 - 확인 못 함: 실제 출력 채널에서 보이는 모양, 링크 이동 (CHECKLIST).
+
+### T10 스케줄러와 실패 복구
+
+- `migrations/0004_runs.sql`(runs, analysis_results), `pipeline.py`(단계별 run_log, 실패 단계부터 재시작,
+  AI 응답 저장 후 반영, 게시 전 표식 확인, 하루 AI 호출 한도, asyncio 잠금, INTERRUPTED 정리, 실패 안내),
+  `scheduler.py`(APScheduler cron, 10분 뒤 재시도 최대 3회, 시작 시 따라잡기 3시간 창).
+- `bot.py`: DiscordPort(게시 시 AllowedMentions.none, 최근 봇 메시지 조회), SIGTERM 정상 종료, 백그라운드
+  작업 정리. `main.py`: Provider/Pipeline/Scheduler 연결, `/sync` 연결.
+- 실행한 검증: ruff check, ruff format --check, pytest 179개 통과 (로컬).
+- 확인 못 함: 실제 시각에 APScheduler가 도는지, docker stop 시 정상 종료 로그 (CHECKLIST).

@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
+import signal
 import sqlite3
 from collections.abc import Awaitable, Callable
 
@@ -72,6 +74,27 @@ class BongpalClient(discord.Client):
         self.sync_handler: Callable[[], Awaitable[Reply]] | None = None
         # Discord 연결 후 한 번 부르는 함수(스케줄러 시작 등).
         self.on_first_ready: Callable[[], Awaitable[None]] | None = None
+        # 종료할 때 부르는 함수(스케줄러 정지).
+        self.on_shutdown: Callable[[], None] | None = None
+        self._background: set[asyncio.Task] = set()
+        self._closing: asyncio.Task | None = None
+
+    def track(self, task: asyncio.Task) -> None:
+        """백그라운드 작업을 잡아 둔다(가비지 수집 방지, 종료 시 취소)."""
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def close(self) -> None:
+        """SIGTERM(docker stop) 등으로 종료할 때: 새 정기 실행을 막고 진행 중 작업을 취소한다.
+
+        DB 변경은 모두 트랜잭션 단위라 중간에 끊겨도 깨지지 않는다. 끊긴 실행은 다음 시작 때
+        INTERRUPTED로 정리되고 이어서 돈다.
+        """
+        if self.on_shutdown is not None:
+            self.on_shutdown()
+        for task in list(self._background):
+            task.cancel()
+        await super().close()
 
     @property
     def rest(self) -> DiscordRest:
@@ -80,6 +103,16 @@ class BongpalClient(discord.Client):
     async def setup_hook(self) -> None:
         health.clear()
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+        if os.name == "posix":
+            # docker stop은 SIGTERM을 보낸다. discord.py의 run()은 SIGINT만 처리하므로 직접 받는다.
+            loop = asyncio.get_running_loop()
+            loop.add_signal_handler(signal.SIGTERM, self._on_sigterm)
+
+    def _on_sigterm(self) -> None:
+        logger.info("SIGTERM 받음, 정상 종료합니다")
+        health.clear()
+        # close()는 백그라운드 작업을 취소하므로 종료 작업은 따로 잡아 둔다.
+        self._closing = asyncio.create_task(self.close())
 
     async def _heartbeat_loop(self) -> None:
         """게이트웨이에 연결돼 있을 때만 heartbeat를 남긴다(헬스체크가 이 파일을 본다)."""
@@ -173,3 +206,40 @@ class BongpalClient(discord.Client):
             rescan_days=self.settings.rescan_days,
             retention_days=self.settings.message_retention_days,
         )
+
+
+class DiscordPort:
+    """파이프라인이 쓰는 Discord 기능 묶음."""
+
+    def __init__(self, client: BongpalClient) -> None:
+        self.client = client
+
+    async def resolve(self) -> ResolutionResult:
+        return await self.client.refresh_resolution()
+
+    @property
+    def rest(self) -> DiscordRest:
+        return self.client.rest
+
+    @property
+    def bot_user_id(self) -> str:
+        assert self.client.user is not None
+        return str(self.client.user.id)
+
+    async def _channel(self, channel_id: str):
+        channel = self.client.get_channel(int(channel_id))
+        if channel is None:
+            channel = await self.client.fetch_channel(int(channel_id))
+        return channel
+
+    async def post(self, channel_id: str, content: str) -> None:
+        channel = await self._channel(channel_id)
+        await channel.send(
+            content, allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True
+        )
+
+    async def recent_bot_messages(self, channel_id: str, limit: int) -> list[str]:
+        channel = await self._channel(channel_id)
+        assert self.client.user is not None
+        me = self.client.user.id
+        return [m.content async for m in channel.history(limit=limit) if m.author.id == me]

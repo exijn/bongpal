@@ -1,0 +1,296 @@
+"""T10 스케줄러와 실패 복구 테스트. 가짜 Discord 포트와 Mock Provider만 쓴다."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import timedelta
+from types import SimpleNamespace
+
+import pytest
+
+from bongpal import briefing, collector, commands, tasks
+from bongpal.ai.provider import MockProvider, ProviderError, ProviderErrorKind
+from bongpal.pipeline import Pipeline, recover_interrupted, stage_status
+from bongpal.scheduler import Scheduler
+from bongpal.tasks import Actor
+from tests.fakes import BOT_ID, FakeRest, ch, days_ago, msg_id, raw_message, resolution
+
+SETTINGS = SimpleNamespace(
+    tz="Asia/Seoul",
+    initial_backfill_days=14,
+    rescan_days=7,
+    message_retention_days=30,
+    ai_max_calls_per_day=10,
+    morning_briefing_time="07:30",
+    evening_briefing_time="21:30",
+)
+CHANNELS = [ch("out", "briefing"), ch("pub", "잡담")]
+
+
+class Crash(BaseException):
+    """프로세스가 강제 종료된 것처럼 모든 except Exception을 지나쳐 빠져나간다."""
+
+
+class FakePort:
+    def __init__(self, conn) -> None:
+        self.conn = conn
+        self.rest = FakeRest()
+        self.bot_user_id = BOT_ID
+        self.posted: list[str] = []
+        self.fail_posts = 0
+        self.crash_after_post = False
+        self.resolve_calls = 0
+
+    async def resolve(self):
+        self.resolve_calls += 1
+        return resolution(CHANNELS, collector.excluded_ids(self.conn))
+
+    async def post(self, channel_id: str, content: str) -> None:
+        assert channel_id == "out"
+        if self.fail_posts:
+            self.fail_posts -= 1
+            raise RuntimeError("Discord 503")
+        self.posted.append(content)
+        if self.crash_after_post:
+            self.crash_after_post = False
+            raise Crash()
+
+    async def recent_bot_messages(self, channel_id: str, limit: int) -> list[str]:
+        return list(reversed(self.posted))[:limit]
+
+
+def _action(mid: str, title: str) -> dict:
+    return {
+        "actions": [
+            {
+                "type": "create_task",
+                "target_id": None,
+                "title": title,
+                "description": None,
+                "status": None,
+                "due_date": "2026-12-01",
+                "start_date": None,
+                "start_time": None,
+                "assignee_ids": None,
+                "confidence": "high",
+                "reason": "요청과 수락",
+                "source_message_ids": [mid],
+            }
+        ]
+    }
+
+
+def _make(db, now, provider=None, settings=SETTINGS):
+    port = FakePort(db)
+    pipe = Pipeline(db, settings, provider or MockProvider(), port)
+    pipe.clock = lambda: now
+    return pipe, port
+
+
+def _seed_message(port, now, content="금요일까지 포스터 부탁해요 / 넵") -> str:
+    at = days_ago(now, 0.5)
+    mid = msg_id(at)
+    port.rest.add("pub", raw_message(mid, "pub", content, at))
+    return mid
+
+
+async def test_full_morning_run_collects_analyzes_applies_and_posts(db, now) -> None:
+    provider = MockProvider(
+        responder=lambda p: _action(
+            json.loads(p.split("<discord_messages>\n")[1].split("\n")[0])["id"], "포스터 만들기"
+        )
+    )
+    pipe, port = _make(db, now, provider)
+    mid = _seed_message(port, now)
+
+    outcome = await pipe.run_scheduled("morning")
+
+    assert outcome.done and not outcome.analysis_failed
+    key = "2026-12-01:morning"
+    assert [stage_status(db, key, s) for s in ("collect", "analyze", "apply", "post")] == ["OK"] * 4
+    [task] = tasks.list_tasks(db)
+    assert task.title == "포스터 만들기" and task.source_message_ids == [mid]
+    assert len(port.posted) == 1 and "포스터 만들기" in port.posted[0]
+    assert port.posted[0].endswith(briefing.marker(key, 1, 1))
+    assert collector.pending_messages(db) == []
+    assert db.execute("SELECT raw FROM analysis_results").fetchone()[0] is None  # 반영 후 지운다
+
+    again = await pipe.run_scheduled("morning")  # 같은 날 다시 불려도 아무것도 안 한다
+    assert again.done and len(port.posted) == 1 and len(provider.prompts) == 1
+
+
+async def test_post_failure_retry_does_not_call_ai_again(db, now) -> None:
+    provider = MockProvider()
+    pipe, port = _make(db, now, provider)
+    _seed_message(port, now)
+    port.fail_posts = 1
+
+    first = await pipe.run_scheduled("morning")
+    assert not first.done and first.failed_stage == "post"
+    assert len(provider.prompts) == 1
+
+    second = await pipe.run_scheduled("morning")
+    assert second.done
+    assert len(provider.prompts) == 1  # AI를 다시 부르지 않았다
+    assert len(port.posted) == 1
+
+
+async def test_crash_after_post_before_record_does_not_duplicate(db, now) -> None:
+    pipe, port = _make(db, now)
+    port.crash_after_post = True
+    with pytest.raises(Crash):
+        await pipe.run_scheduled("morning")
+    assert len(port.posted) == 1
+    assert stage_status(db, "2026-12-01:morning", "post") == "RUNNING"
+
+    # 재시작: 새 파이프라인(새 잠금), 중단 기록 정리 후 이어서 실행
+    restarted = Pipeline(db, SETTINGS, MockProvider(), port)
+    restarted.clock = lambda: now
+    assert recover_interrupted(db, now) == 1
+    outcome = await restarted.run_scheduled("morning")
+
+    assert outcome.done
+    assert len(port.posted) == 1  # 중복 게시 없음
+
+
+async def test_crash_mid_run_leaves_no_permanent_lock(db, now) -> None:
+    class CrashingProvider(MockProvider):
+        async def analyze(self, prompt: str) -> str:
+            raise Crash()
+
+    pipe, port = _make(db, now, CrashingProvider())
+    _seed_message(port, now)
+    with pytest.raises(Crash):
+        await pipe.run_scheduled("morning")
+    assert not pipe.lock.locked()  # 같은 프로세스에서도 잠금이 풀린다
+
+    recover_interrupted(db, now)
+    assert db.execute("SELECT COUNT(*) FROM run_log WHERE status = 'RUNNING'").fetchone()[0] == 0
+    pipe.provider = MockProvider()
+    assert (await pipe.run_scheduled("morning")).done
+
+
+async def test_ai_failure_briefs_from_existing_db_with_notice(db, now) -> None:
+    tasks.create_task(db, title="기존 업무", due_date="2026-12-01", actor=Actor.ai(), now=now)
+    provider = MockProvider(responses=[ProviderError(ProviderErrorKind.AUTH, "종료 코드 1")])
+    pipe, port = _make(db, now, provider)
+    _seed_message(port, now)
+
+    outcome = await pipe.run_scheduled("morning")
+
+    assert outcome.done and outcome.analysis_failed
+    [text] = port.posted
+    assert "기존 업무" in text and briefing.FAILURE_NOTICE in text
+    assert "AUTH" not in text
+    assert len(collector.pending_messages(db)) == 1  # 분석 못 한 메시지는 다음에 다시
+    row = db.execute(
+        "SELECT error FROM run_log WHERE stage = 'analyze' ORDER BY id DESC"
+    ).fetchone()
+    assert row[0] == "AI_AUTH"  # /status에서 볼 수 있다
+
+
+async def test_ai_budget_spreads_backfill_over_days(db, now) -> None:
+    settings = SimpleNamespace(**{**vars(SETTINGS), "ai_max_calls_per_day": 1})
+    provider = MockProvider()
+    pipe, port = _make(db, now, provider, settings)
+    for i in range(400):
+        at = days_ago(now, 10) + timedelta(minutes=i)
+        port.rest.add("pub", raw_message(msg_id(at), "pub", "가" * 400, at))
+
+    await pipe.run_scheduled("morning")
+    await pipe.run_scheduled("evening")  # 같은 날: 한도를 다 써서 분석하지 않는다
+    assert len(provider.prompts) == 1
+    left = len(collector.pending_messages(db))
+    assert 0 < left < 400
+
+    pipe.clock = lambda: now + timedelta(days=1)
+    await pipe.run_scheduled("morning")
+    assert len(provider.prompts) == 2
+    assert len(collector.pending_messages(db)) < left
+
+
+async def test_sync_and_scheduled_runs_do_not_overlap(db, now) -> None:
+    gate = asyncio.Event()
+
+    class SlowProvider(MockProvider):
+        async def analyze(self, prompt: str) -> str:
+            await gate.wait()
+            return await super().analyze(prompt)
+
+    pipe, port = _make(db, now, SlowProvider())
+    _seed_message(port, now)
+    running = asyncio.create_task(pipe.run_scheduled("morning"))
+    await asyncio.sleep(0.05)
+
+    busy = await pipe.sync_reply()
+    assert "진행 중" in busy.text
+
+    second = asyncio.create_task(pipe.run_scheduled("morning"))  # 기다렸다가 이어서 한다
+    await asyncio.sleep(0.05)
+    assert not second.done()
+    gate.set()
+    assert (await running).done and (await second).done
+    assert len(port.posted) == 1
+
+    reply = await pipe.sync_reply()
+    assert "마쳤어요" in reply.text
+
+
+async def test_channel_exclude_applies_before_next_scheduled_run(db, now) -> None:
+    pipe, port = _make(db, now)
+    mid = _seed_message(port, now)
+    await pipe.run_sync()
+    tasks.create_task(db, title="잡담 업무", source_message_ids=[mid], actor=Actor.ai(), now=now)
+    admin = Actor("user", "u-admin", is_admin=True, is_member=True)
+
+    res = await port.resolve()
+    commands.channel_exclude(db, admin, now, res, "잡담")  # 정기 실행을 기다리지 않는다
+
+    assert db.execute("SELECT content FROM messages").fetchone()[0] is None
+    port.rest.calls.clear()
+    await pipe.run_scheduled("morning")
+    assert "pub" not in port.rest.calls
+    assert "잡담 업무" not in port.posted[-1]
+
+
+async def test_scheduler_retries_then_posts_generic_notice(db, now) -> None:
+    pipe, port = _make(db, now)
+    retries: list[tuple[str, str]] = []
+    sched = Scheduler(pipe, SETTINGS, schedule_retry=lambda k, key, when: retries.append((k, key)))
+    port.fail_posts = 10
+
+    await sched.run("morning")
+    await sched.run("morning", "2026-12-01:morning")
+    assert retries == [("morning", "2026-12-01:morning")] * 2
+    port.fail_posts = 1  # 마지막 시도는 실패, 안내 게시는 성공
+    await sched.run("morning", "2026-12-01:morning")
+
+    assert len(retries) == 2
+    assert port.posted == [
+        f"{briefing.GENERIC_FAILURE_TEXT}\n{briefing.marker('2026-12-01:morning', 1, 1)}"
+    ]
+
+
+async def test_startup_recovers_and_catches_up_missed_run(db, now) -> None:
+    # KST 08:00, 아침(07:30) 실행이 배포 재시작으로 끊겼다.
+    at = now.replace(hour=23, minute=0) - timedelta(days=1)
+    pipe, port = _make(db, at)
+    sched = Scheduler(pipe, SETTINGS, schedule_retry=lambda *a: None)
+    db.execute(
+        "INSERT INTO runs (run_key, kind, status, created_at, updated_at)"
+        " VALUES ('2026-12-01:morning', 'morning', 'RUNNING', 'x', 'x')"
+    )
+    db.execute(
+        "INSERT INTO run_log (run_key, stage, status, started_at)"
+        " VALUES ('2026-12-01:morning', 'collect', 'RUNNING', 'x')"
+    )
+    db.commit()
+
+    assert sched.due_catch_up(at) == ["morning"]
+    await sched.startup()
+
+    assert len(port.posted) == 1
+    assert sched.due_catch_up(at) == []
+    late = at + timedelta(hours=5)
+    assert sched.due_catch_up(late) == []  # 창(3시간)이 지나면 따라잡지 않는다
