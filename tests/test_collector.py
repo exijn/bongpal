@@ -46,7 +46,7 @@ def test_sync_channel_registry_does_not_announce_initial_seed(tmp_path: Path) ->
     fresh_conn = connect(str(tmp_path / "fresh.db"))
     run_migrations(fresh_conn)
     newly_added = sync_channel_registry(
-        fresh_conn, [("chan-2", "채팅", "text", None), ("chan-3", "방송부", "text", None)]
+        fresh_conn, [("chan-2", "채팅", "text", None), ("chan-3", "가상부서", "text", None)]
     )
     fresh_conn.close()
     assert newly_added == []
