@@ -30,8 +30,21 @@ jobs:
           AI_PROVIDER: mock
         run: uv run pytest
 
+  image:
+    # 개발 PC에 Docker가 없어도 Dockerfile을 실제로 빌드하고 운영 성질(사용자 분리, 볼륨 유지,
+    # 헬스체크, 백업/복구)을 점검한다. 비밀값은 쓰지 않는다.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 이미지 빌드
+        run: docker build -t bongpal:ci .
+
+      - name: 이미지 점검
+        run: bash deploy/image-check.sh bongpal:ci
+
   deploy:
-    needs: test
+    needs: [test, image]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     environment: production

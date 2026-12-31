@@ -84,6 +84,7 @@ backup_db() {
     exit 1
   fi
   docker cp "${cid}:/data/_deploy_backup.db" "$BACKUP_DIR/$BACKUP_NAME"
+  chmod 600 "$BACKUP_DIR/$BACKUP_NAME"
   docker compose exec -T bongpal rm -f /data/_deploy_backup.db || true
   BACKUP_FILE="$BACKUP_DIR/$BACKUP_NAME"
   echo "백업 완료: $BACKUP_FILE"

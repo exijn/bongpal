@@ -3,6 +3,7 @@ name: bongpal
 services:
   bongpal:
     build: .
+    image: ${BONGPAL_IMAGE:-bongpal:local}
     restart: unless-stopped
     init: true
     stop_grace_period: 30s
