@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import sys
 
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -23,7 +23,7 @@ def _split_names(value: str) -> list[str]:
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(extra="ignore")
 
-    discord_bot_token: str
+    discord_bot_token: SecretStr  # repr이나 로그에 값이 나오지 않는다
     server: str
     member_role: str
     admin_roles: str

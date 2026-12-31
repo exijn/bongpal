@@ -51,7 +51,7 @@ def main() -> None:
     client.on_shutdown = scheduler.shutdown
     logger.info("AI Provider: %s", provider.name)
     try:
-        client.run(settings.discord_bot_token, log_handler=None)
+        client.run(settings.discord_bot_token.get_secret_value(), log_handler=None)
     except discord.LoginFailure:
         logger.error("Discord 로그인 실패: DISCORD_BOT_TOKEN을 확인하세요")
         sys.exit(1)

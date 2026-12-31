@@ -4,9 +4,9 @@ from bongpal.config import load_settings
 
 REQUIRED_ENV = {
     "DISCORD_BOT_TOKEN": "fake-token",
-    "SERVER": "가짜 학생회 서버",
+    "SERVER": "가짜 서버",
     "MEMBER_ROLE": "everyone",
-    "ADMIN_ROLES": "회장단, 부회장단",
+    "ADMIN_ROLES": "관리팀, 부관리팀",
     "OUTPUT_CHANNEL": "todo",
 }
 
@@ -28,9 +28,10 @@ def test_load_settings_succeeds_with_all_required_vars(monkeypatch: pytest.Monke
 
     settings = load_settings()
 
-    assert settings.discord_bot_token == "fake-token"
+    assert settings.discord_bot_token.get_secret_value() == "fake-token"
+    assert "fake-token" not in repr(settings)
     assert settings.member_role == "everyone"
-    assert settings.admin_role_names == ["회장단", "부회장단"]
+    assert settings.admin_role_names == ["관리팀", "부관리팀"]
     assert settings.output_channel == "todo"
     assert settings.excluded_channel_names == []
     assert settings.ai_provider == "mock"
@@ -40,11 +41,11 @@ def test_excluded_channels_optional_and_splits_names(monkeypatch: pytest.MonkeyP
     _clear_env(monkeypatch)
     for name, value in REQUIRED_ENV.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setenv("EXCLUDED_CHANNELS", "회장단, 기수별 채팅")
+    monkeypatch.setenv("EXCLUDED_CHANNELS", "관리팀, 동아리방 채팅")
 
     settings = load_settings()
 
-    assert settings.excluded_channel_names == ["회장단", "기수별 채팅"]
+    assert settings.excluded_channel_names == ["관리팀", "동아리방 채팅"]
 
 
 def test_missing_required_vars_exits_and_does_not_leak_values(

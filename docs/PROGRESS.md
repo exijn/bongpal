@@ -4,11 +4,11 @@
 
 ## 현재 상태
 
-- 완료: T1, T2, 사전 수정 (a)(b)(c), T3, T4, T5, T6, T7, T8, T9, T10, T11
-- 다음 단계: T12 최종 점검. 수집부터 게시까지 통합 테스트(가짜 Discord + Mock), 전체 코드 보안 검토,
-  git 기록의 비밀값/개인정보 검사, `docs/CHECKLIST.md` 정리.
-- 배포: `DEPLOY_ENABLED=false`로 고정돼 있다. 서버, Discord 토큰, Codex 로그인 없이 개발 중이다.
-  배포 당일에 `docs/DEPLOY.md` 순서대로 한 번에 켠다. 그 전에는 `true`로 바꾸지 않는다.
+- 완료: T1~T12 전부, 사전 수정 (a)(b)(c). MVP 코드는 끝났고 배포만 남았다.
+- 다음 단계: 배포 당일 `docs/DEPLOY.md`를 0단계부터 순서대로 진행하고, `docs/CHECKLIST.md`를 체크한다.
+  체크리스트에서 문제가 나오면 그 항목부터 고친다. 맨 위 "배포 전에 결정할 것" 두 항목은 사용자 판단이다.
+- 배포: `DEPLOY_ENABLED=false`로 고정돼 있다. DEPLOY.md 7단계 전에는 `true`로 바꾸지 않는다.
+- CI: test(ruff, pytest), image(Docker 빌드 + `deploy/image-check.sh` + `deploy/deploy-check.sh`), deploy(건너뜀).
 
 ## 개발 환경 메모 (Windows 개발 PC)
 
@@ -120,5 +120,17 @@
   deploy.sh 롤백 복구도 stdin 방식으로 변경. compose에 `image:` 이름, `stop_grace_period`.
 - README 완성, `docs/DEPLOY.md`를 배포 당일 순서 가이드로 전면 재작성(각 단계 "있으면 확인, 없으면 만들기").
 - `workflow_dispatch` 추가(첫 배포용), codex `--web-search disabled`, 프롬프트에 도구 사용 금지 규칙.
-- 실행한 검증: ruff check, ruff format --check, pytest 로컬 통과, Actions test/image job 결과는 아래 줄에 기록.
+- 실행한 검증: ruff check, ruff format --check, pytest 로컬 통과, Actions test/image job 통과(image-check 15개 PASS).
 - 확인 못 함: 실제 서버에서의 빌드/배포/복구, 컨테이너 안 Codex 샌드박스 (CHECKLIST).
+
+### T12 최종 점검
+
+- `tests/test_integration.py`: 수집 → Mock 분석 → 반영 → 아침 게시 → `/review` 승인 → 완료 보고와 메시지 속
+  지시 → 저녁 게시 → 재실행 시 중복 없음 → 다음 날. 비공개 채널 내용이 프롬프트/DB/브리핑에 없음을 확인.
+- 보안 검토: 로그 호출 전체 확인(개수, 분류, 이름만), 봇 토큰 `SecretStr`, 게시와 응답은 AllowedMentions.none,
+  Codex는 별도 사용자 + 최소 환경 + 웹 검색 끔. git 기록 검사(토큰, 키, 스노플레이크, IP 없음). 실제 이름일 수
+  있는 값은 현재 파일에서 가상 이름으로 교체(과거 기록은 CHECKLIST에 사용자 판단으로 남김).
+- CI `image` job에 `deploy/deploy-check.sh` 추가: 러너의 실제 Docker로 정상 배포, 크래시 루프 감지와
+  DB 복구 롤백, 문서만 변경 건너뜀을 확인(모두 PASS).
+- 실행한 검증: ruff check, ruff format --check, pytest 180개 통과 (로컬). Actions test, image 통과.
+- 확인 못 함: 서버, 실제 Discord, 실제 Codex가 필요한 모든 항목 (`docs/CHECKLIST.md`).
