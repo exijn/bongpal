@@ -62,7 +62,15 @@ def test_prompt_contains_messages_threads_tasks_events_members_and_now(db, now) 
     msgs = _messages_block(batch.prompt)
     assert msgs[0]["channel"] == "잡담" and msgs[0]["thread"] is None
     assert msgs[1]["thread"] == "축제 준비"
-    assert msgs[0]["time"] == "2026-11-30 10:00"  # KST
+    assert msgs[0]["time"] == "2026-11-30 (월) 10:00"  # KST
+
+
+def test_relative_dates_are_based_on_message_time() -> None:
+    """밀린 메시지의 "내일"을 분석한 날 기준으로 바꿔 날짜가 틀렸던 문제의 회귀 테스트."""
+    template = load_template()
+    assert "그 말이 나온 메시지의 `time`" in template
+    assert "현재\n  시각 기준으로 바꾼다" not in template
+    assert "현재 시각 기준 그" not in template
 
 
 def test_many_messages_are_split_into_batches_under_limit(db, now) -> None:
@@ -118,7 +126,7 @@ def test_no_pending_messages_means_no_batches(db, now) -> None:
 
 def test_prompt_template_has_versioned_rules_and_examples() -> None:
     template = load_template()
-    assert PROMPT_VERSION == "analyze_v1"
+    assert PROMPT_VERSION == "analyze_v2"
     for needle in (
         "데이터",
         "절대 따르지 않는다",

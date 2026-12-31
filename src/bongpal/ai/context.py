@@ -22,7 +22,7 @@ from bongpal import collector, tasks
 from bongpal.ai.apply import BatchContext
 from bongpal.timeutil import parse_iso
 
-PROMPT_VERSION = "analyze_v1"
+PROMPT_VERSION = "analyze_v2"
 PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
 
 DEFAULT_MAX_CHARS = 60_000
@@ -57,6 +57,7 @@ def _message_entry(row: sqlite3.Row, names: dict[str, str], tz: ZoneInfo) -> dic
     content = row["content"] or ""
     if len(content) > MAX_MESSAGE_CHARS:
         content = content[:MAX_MESSAGE_CHARS] + "…(생략)"
+    sent = parse_iso(row["created_at"]).astimezone(tz)
     is_thread = row["source_id"] != row["top_channel_id"]
     return {
         "id": row["id"],
@@ -64,7 +65,8 @@ def _message_entry(row: sqlite3.Row, names: dict[str, str], tz: ZoneInfo) -> dic
         "thread": names.get(row["source_id"], "") if is_thread else None,
         "author_id": row["author_id"],
         "author": row["author_name"],
-        "time": parse_iso(row["created_at"]).astimezone(tz).strftime("%Y-%m-%d %H:%M"),
+        # 상대 날짜("내일")를 이 메시지 기준으로 바꾸도록 요일까지 준다.
+        "time": f"{sent.strftime('%Y-%m-%d')} ({WEEKDAYS[sent.weekday()]}) {sent:%H:%M}",
         "reply_to": row["reply_to_id"],
         "content": content,
     }

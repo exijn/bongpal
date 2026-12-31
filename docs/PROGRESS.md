@@ -4,11 +4,10 @@
 
 ## 현재 상태
 
-- 완료: T1~T12 전부, 사전 수정 (a)(b)(c), 배포 전 수정 네 가지(2027-01-01), DEPLOY.md 1~6단계.
-- 막힌 것: Discord 봇의 Message Content Intent가 꺼져 있다(`GET /applications/@me`로 확인). 사용자가 켜야 한다.
-- 다음 단계: Intent가 켜진 것을 확인한 뒤 DEPLOY.md 7단계(`DEPLOY_ENABLED=true`, workflow_dispatch)부터.
-  첫 배포가 healthy면 9단계 Codex 로그인, 실제 분석 한 번, `docs/CHECKLIST.md`.
-- 배포: 아직 한 번도 하지 않았다. `DEPLOY_ENABLED=false`.
+- 완료: T1~T12 전부, 배포 전 수정, 첫 배포(healthy), Codex 로그인, `AI_PROVIDER=codex` 전환, 실제 분석 한 번.
+- 다음 단계: `docs/CHECKLIST.md`의 남은 항목(대부분 사용자가 Discord에서 확인). 첫 분석에서 날짜가 틀린 항목과
+  이미 지난 업무를 어떻게 정리할지 사용자가 정한다. 일정은 고치는 명령이 없다.
+- 배포: `DEPLOY_ENABLED=true`. 코드가 바뀐 main push는 자동 배포된다.
 - CI: test(ruff, pytest), image(Docker 빌드 + `deploy/image-check.sh` + `deploy/deploy-check.sh`), deploy(건너뜀).
 
 ## 개발 환경 메모 (Windows 개발 PC)
@@ -145,3 +144,13 @@
 - 서버: `run-deploy.sh`를 가이드 내용으로 교체(이전 것은 `.bak`), `.env` 필수 값 입력(600, mock), 배포 키가 forced
   command로 등록된 것 확인, GitHub 시크릿 갱신(호스트 키는 검증된 known_hosts에서). 읽기 전용으로 이름 해석 확인.
 - 확인 못 함: 실제 배포, Codex 로그인과 분석.
+
+### 첫 배포와 실제 분석 (2027-01-01)
+
+- 첫 배포 `BONGPAL_DEPLOY_RESULT=deployed`, healthy, 재시작 0회. Codex 기기 로그인, 컨테이너를 다시 만든 뒤에도 유지.
+- 실제 분석 한 번(`/sync`와 같은 `Pipeline.run_sync()`, 게시 없음): 메시지 1762개, 묶음 6개, 수집 22초, 분석 약 5분,
+  스키마 오류 0, 거부 0, 업무 41건, 일정 12건, 검토 대기 30건. 끝난 뒤 남은 codex 프로세스 없음.
+- 찾은 문제: 밀린 메시지의 "내일" 같은 표현을 메시지가 아니라 분석한 날 기준으로 바꿔 날짜 7건이 틀렸다.
+  이미 끝난 행사의 준비 업무도 등록됐다. `prompts/analyze_v2.md`로 고치고 메시지 시각에 요일을 붙였다.
+- Codex 샌드박스(bubblewrap)는 서버에서도 안 뜬다. 분석은 명령 실행이 필요 없어 그대로 성공했다. 보안 옵션은 풀지 않았다.
+- 실행한 검증: ruff check, ruff format --check, pytest 187개 통과(로컬).
