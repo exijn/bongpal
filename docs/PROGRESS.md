@@ -4,9 +4,9 @@
 
 ## 현재 상태
 
-- 완료: T1, T2, 사전 수정 (a)(b)(c), T3, T4, T5, T6, T7
-- 다음 단계: T8 명령어, 검토, 채널 관리. `bongpal/commands.py`에 권한 판단과 명령 로직(순수 함수),
-  `bot.py`에 app_commands 등록과 버튼 처리(custom_id `review:approve:<id>`, 재시작 후에도 동작)를 만든다.
+- 완료: T1, T2, 사전 수정 (a)(b)(c), T3, T4, T5, T6, T7, T8
+- 다음 단계: T9 브리핑. `bongpal/briefing.py`에 아침/저녁 브리핑 본문 생성(DB + 템플릿), 2000자 분할,
+  게시 표식(중복 게시 확인용), 새 채널 1회 안내, 실패 시 일반 안내 문구를 만든다.
 - 배포: `DEPLOY_ENABLED=false`로 고정돼 있다. 서버, Discord 토큰, Codex 로그인 없이 개발 중이다.
   배포 당일에 `docs/DEPLOY.md` 순서대로 한 번에 켠다. 그 전에는 `true`로 바꾸지 않는다.
 
@@ -84,3 +84,12 @@
 - 실행한 검증: ruff check, ruff format --check, pytest 139개 통과 (로컬, 가짜 codex 실행 파일).
   릴리스 tarball SHA256을 직접 내려받아 대조했다(x86_64).
 - 확인 못 함: Docker 빌드, 컨테이너 안 sudo/bubblewrap 동작, 실제 로그인과 분석 (CHECKLIST).
+
+### T8 명령어, 검토, 채널 관리
+
+- `commands.py`: 권한(`actor_for`, `check_access`), /todo /mytodo /today /task create|edit|done, /review 목록과
+  승인/반려, /status, /channel exclude|include|list. `render.py`: 멘션/마크다운 무력화, 원본 링크, 길이 제한.
+- `discord_commands.py`: app_commands 등록(지정 서버에만 sync), ephemeral 응답, AllowedMentions.none,
+  검토 버튼은 on_interaction에서 custom_id로 처리. `/sync`는 `client.sync_handler`(T10에서 연결)를 부른다.
+- 실행한 검증: ruff check, ruff format --check, pytest 162개 통과 (로컬). 명령 트리 등록을 로컬에서 확인.
+- 확인 못 함: 실제 Discord에서 명령 표시, 상호작용의 역할 정보, 버튼 동작 (CHECKLIST).

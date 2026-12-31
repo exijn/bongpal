@@ -9,10 +9,13 @@ import asyncio
 import logging
 import math
 import sqlite3
+from collections.abc import Awaitable, Callable
 
 import discord
+from discord import app_commands
 
-from bongpal import collector, health
+from bongpal import collector, discord_commands, health
+from bongpal.commands import Reply
 from bongpal.config import Settings
 from bongpal.discord_api import DiscordRest
 from bongpal.guild import ResolutionResult, build_resolution, channel_from_json
@@ -62,6 +65,13 @@ class BongpalClient(discord.Client):
         self.guild_id: str | None = None
         self.resolution: ResolutionResult | None = None
         self._heartbeat_task: asyncio.Task | None = None
+        self.tree = app_commands.CommandTree(self)
+        discord_commands.register(self, self.tree)
+        self._commands_synced = False
+        # /sync가 부르는 함수. 스케줄러(T10)가 연결한다.
+        self.sync_handler: Callable[[], Awaitable[Reply]] | None = None
+        # Discord 연결 후 한 번 부르는 함수(스케줄러 시작 등).
+        self.on_first_ready: Callable[[], Awaitable[None]] | None = None
 
     @property
     def rest(self) -> DiscordRest:
@@ -119,7 +129,19 @@ class BongpalClient(discord.Client):
             if others:
                 logger.warning("지정되지 않은 서버는 무시합니다: %s", ", ".join(others))
             await self.refresh_resolution()
+        if not self._commands_synced:
+            target = discord.Object(id=int(self.guild_id))
+            self.tree.copy_global_to(guild=target)
+            await self.tree.sync(guild=target)
+            self._commands_synced = True
+            if self.on_first_ready is not None:
+                await self.on_first_ready()
         logger.info("박봉팔 Discord 연결 완료")
+
+    async def on_interaction(self, interaction: discord.Interaction) -> None:
+        if not self.is_target_guild(interaction.guild_id):
+            return
+        await discord_commands.handle_component(self, interaction)
 
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
         if not self.is_target_guild(payload.guild_id):
