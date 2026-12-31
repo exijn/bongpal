@@ -1,0 +1,45 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["actions"],
+  "properties": {
+    "actions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "target_id",
+          "title",
+          "description",
+          "status",
+          "due_date",
+          "start_date",
+          "start_time",
+          "assignee_ids",
+          "confidence",
+          "reason",
+          "source_message_ids"
+        ],
+        "properties": {
+          "type": {"type": "string", "enum": ["create_task", "create_event", "update_task", "update_event"]},
+          "target_id": {"type": ["integer", "null"]},
+          "title": {"type": ["string", "null"]},
+          "description": {"type": ["string", "null"]},
+          "status": {
+            "type": ["string", "null"],
+            "enum": ["PENDING", "IN_PROGRESS", "BLOCKED", "COMPLETED", "CANCELLED", "SCHEDULED", null]
+          },
+          "due_date": {"type": ["string", "null"]},
+          "start_date": {"type": ["string", "null"]},
+          "start_time": {"type": ["string", "null"]},
+          "assignee_ids": {"type": ["array", "null"], "items": {"type": "string"}},
+          "confidence": {"type": "string", "enum": ["high", "low"]},
+          "reason": {"type": "string"},
+          "source_message_ids": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    }
+  }
+}

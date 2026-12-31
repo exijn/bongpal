@@ -4,10 +4,9 @@
 
 ## 현재 상태
 
-- 완료: T1, T2, 사전 수정 (a)(b)(c), T3, T4
-- 다음 단계: T5 AI 제안 검증과 반영. `bongpal/ai/schema.py`(Pydantic Action, 평평한 strict 스키마),
-  `ai/provider.py`(Provider 기반 클래스 + MockProvider), `ai/apply.py`(검증기, 신규 자동 등록/제안 저장,
-  중복 방지 키)를 만든다.
+- 완료: T1, T2, 사전 수정 (a)(b)(c), T3, T4, T5
+- 다음 단계: T6 컨텍스트 구성과 프롬프트. `bongpal/ai/context.py`에서 대기 메시지 + 미완료 업무 + 가까운
+  일정 + 구성원 + 현재 시각을 글자 수 제한 안에서 묶음으로 나누고, `prompts/analyze_v1.md`를 만든다.
 - 배포: `DEPLOY_ENABLED=false`로 고정돼 있다. 서버, Discord 토큰, Codex 로그인 없이 개발 중이다.
   배포 당일에 `docs/DEPLOY.md` 순서대로 한 번에 켠다. 그 전에는 `true`로 바꾸지 않는다.
 
@@ -56,3 +55,11 @@
 - `db.transaction`: BEGIN IMMEDIATE, 중첩 시 바깥 트랜잭션에 합류.
 - 실행한 검증: ruff check, ruff format --check, pytest 89개 통과 (로컬).
 - 확인 못 함: 없음 (DB 로직만 있어 로컬 테스트로 충분).
+
+### T5 AI 제안 검증과 반영
+
+- `ai/schema.py` + `prompts/analysis_schema.json`(엄격 스키마, 일치 여부 테스트), `ai/provider.py`
+  (AIProvider, ProviderError 분류, MockProvider), `ai/apply.py`(전체 스키마 검증 → Action별 검증 →
+  한 트랜잭션 반영, high 신규만 자동 등록, 나머지는 proposals, 중복 방지).
+- 실행한 검증: ruff check, ruff format --check, pytest 120개 통과 (로컬).
+- 확인 못 함: 없음 (Mock만으로 확인 가능한 범위).
