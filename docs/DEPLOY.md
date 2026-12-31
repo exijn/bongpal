@@ -1,50 +1,93 @@
-# 배포
+# 배포 가이드 (한 번에 배포하기)
 
-`main`에 push되면 GitHub Actions(`ci.yml`)가 테스트를 돌리고, 통과하면 `deploy` job이 SSH로
-서버에 접속해 고정된 배포 스크립트 하나만 실행한다. 에이전트나 사람이 서버에 직접 접속해서
-배포하지 않는다 — 서버 직접 접속은 최초 설정과 상태 확인에만 쓴다.
+배포 당일에 위에서부터 순서대로 진행한다. 서버 상태를 모르는 상태에서 시작하므로 **모든 단계는 먼저 이미
+있는 것을 확인하고, 없을 때만 만든다.** 이미 있는 서비스, 컨테이너, 방화벽, SSH 서버 설정은 건드리지 않는다.
+
+표기: `PC$`는 작업하는 PC(Git Bash 등), `서버$`는 서버 셸이다. `<...>`는 직접 채운다. 이 문서와 저장소에는
+실제 주소, 계정, ID, 토큰을 적지 않는다(공개 저장소).
 
 ## 전체 구조
 
 ```
-GitHub Actions (deploy job)
-  └─ ssh deploy@서버 "deploy"   # 어떤 문자열을 보내도 서버가 무시한다
-       └─ sshd가 authorized_keys의 forced command로 강제 실행:
-            ~/bongpal/run-deploy.sh         (저장소 밖, 수정 불가 고정 스크립트)
-              0. flock으로 배포 잠금 (겹치는 배포 방지)
-              1. git fetch && git reset --hard origin/main   (레포를 최신으로)
-              2. exec bash deploy/deploy.sh                  (새 프로세스로 교체 실행)
-                   - 마지막 성공 배포 이후 문서만 바뀌었으면 재시작 없이 종료
-                   - DB 온라인 백업 (bongpal.dbtool, 무결성 검사)
-                   - docker compose build && docker compose up -d
-                   - HEALTHCHECK healthy 대기 후 45초 동안 재시작 없는지 관찰
-                   - 실패 시 이전 커밋으로 되돌리고, 봇을 멈춘 뒤 백업 DB 복구
-                     (남은 -wal/-shm 삭제) 후 재기동
-                   - 마지막 줄: BONGPAL_DEPLOY_RESULT=deployed|skipped-docs-only|rolled-back|failed
+main에 push (또는 gh workflow run ci.yml --ref main)
+└─ GitHub Actions
+   ├─ test   : ruff, pytest (Mock Provider)
+   ├─ image  : Docker 이미지 빌드 + 운영 성질 점검 (deploy/image-check.sh)
+   └─ deploy : DEPLOY_ENABLED=true일 때만. 한 번에 하나(concurrency: deploy-production)
+        └─ ssh 배포키로 접속 → 서버 authorized_keys의 forced command가 무조건 실행:
+             ~/bongpal/run-deploy.sh (저장소 밖 고정 스크립트)
+               0. flock으로 배포 잠금
+               1. git fetch && git reset --hard origin/main
+               2. exec bash deploy/deploy.sh
+                    - 마지막 성공 배포 이후 문서만 바뀌었으면 재시작 없이 종료
+                    - DB 온라인 백업(무결성 검사) → ~/bongpal/backups
+                    - docker compose build && up -d
+                    - HEALTHCHECK healthy 후 45초 동안 재시작 없는지 관찰 (크래시 루프 감지)
+                    - 실패 시: 이전 커밋으로 되돌림 → 봇 정지 → 백업 DB 복구(남은 -wal/-shm 삭제) → 재기동
+                    - 마지막 줄: BONGPAL_DEPLOY_RESULT=deployed|skipped-docs-only|rolled-back|failed
 ```
 
-`run-deploy.sh`를 저장소 밖에 두고 수정 불가능한 고정 스크립트로 유지하는 이유: 만약 이 스크립트가
-저장소 안에 있었다면, 실행 도중 `git reset --hard`가 자기 자신의 파일을 바꿔버려서 셸이 스크립트를
-읽다가 깨질 수 있다. `exec`로 새 프로세스를 띄워 `deploy/deploy.sh`(저장소 안, 매 배포마다 최신)를
-읽게 하면 이 문제가 없다.
+서버에 남는 것: `~/bongpal/app`(저장소), `~/bongpal/app/.env`, `~/bongpal/run-deploy.sh`,
+`~/bongpal/backups/`, `~/bongpal/.last_good_sha`, `~/bongpal/.deploy.lock`, Docker 볼륨 `bongpal_bongpal-data`
+(DB), `bongpal_codex-home`(Codex 인증). 배포는 `.env`, DB, 인증 볼륨을 덮어쓰거나 지우지 않는다.
 
-## 서버 최초 설정 (최초 1회, 사람이 하거나 에이전트가 초기 설정 단계에서 수행)
+---
 
-1. 박봉팔 전용 디렉터리 생성: `~/bongpal/{app,data,backups}`. 기존 서비스/컨테이너/방화벽/SSH 서버
-   설정은 건드리지 않는다.
-2. `~/bongpal/app`에 저장소를 clone한다.
-3. 배포 전용 SSH 키(ed25519)를 **이 작업을 수행하는 PC**에서 새로 생성한다. 저장소 밖에 보관하고,
-   개인 키를 저장소나 GitHub에 올리지 않는다.
-4. 서버의 `~/.ssh/authorized_keys`를 백업한 뒤, 배포 키의 공개키를 forced command로 제한해서 한 줄만
-   추가한다.
+## 0. 시작 전 확인 (PC)
 
+```bash
+PC$ gh auth status                       # GitHub 로그인
+PC$ gh variable get DEPLOY_ENABLED       # false 여야 한다. 마지막 단계 전까지 false 유지
+PC$ gh run list --limit 3                # main 최신 커밋의 test, image job이 success인지
+```
+
+준비물: 서버 주소/포트/계정(사용자가 알고 있는 값), Discord 봇 토큰, 박봉팔 전용 ChatGPT 계정.
+
+## 1. 새 PC에서 서버 SSH 접속
+
+1. 개인 접속 키가 있는지 확인하고, 없으면 만든다(배포 키와 별개).
+   ```bash
+   PC$ ls ~/.ssh/
+   PC$ ssh-keygen -t ed25519 -C "<이 PC 이름>"          # id_ed25519가 없을 때만
    ```
-   command="/home/<user>/bongpal/run-deploy.sh",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,no-user-rc ssh-ed25519 AAAA... bongpal-deploy
+2. 서버에 공개키 등록. 다른 접속 수단(비밀번호, 기존 PC)이 있어야 한다.
+   ```bash
+   PC$ ssh-copy-id -p <포트> <계정>@<주소>              # 또는 기존 PC에서 authorized_keys에 한 줄 추가
+   ```
+3. 처음 접속할 때 표시되는 호스트 키 지문을 서버 관리 화면이나 기존 PC의 `known_hosts`와 대조한다.
+   ```bash
+   PC$ ssh -p <포트> <계정>@<주소> 'echo 접속 확인'
+   서버$ for f in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf "$f"; done   # 서버 쪽 지문
    ```
 
-   이 키로 접속하면 클라이언트가 어떤 커맨드를 보내든 서버는 `run-deploy.sh`만 실행한다.
-5. `~/bongpal/run-deploy.sh` 생성 (저장소 밖, 실행 권한 700):
+## 2. 서버 상태 확인 (읽기만)
 
+```bash
+서버$ uname -m; cat /etc/os-release | head -3        # x86_64(amd64) 또는 aarch64(arm64)여야 한다
+서버$ docker --version; docker compose version       # 없으면 3단계
+서버$ command -v git flock                           # flock은 util-linux
+서버$ ls -la ~/bongpal 2>/dev/null                   # 이전 설정이 남아 있는지
+서버$ docker ps --format '{{.Names}}\t{{.Status}}'   # 다른 서비스 확인(건드리지 않는다)
+서버$ docker volume ls | grep bongpal                # 이전 DB/인증 볼륨이 있는지
+서버$ grep -c bongpal-deploy ~/.ssh/authorized_keys  # 배포 키가 이미 있는지
+서버$ df -h ~                                         # 여유 공간(이미지 빌드에 2GB 이상)
+```
+
+`~/bongpal`이 이미 있으면 아래 단계에서 "있으면" 쪽을 따른다. 볼륨이 있으면 지우지 않는다(이전 데이터).
+
+## 3. 서버 준비
+
+1. Docker가 없을 때만 공식 문서(docs.docker.com/engine/install)대로 Docker Engine과 compose 플러그인을
+   설치하고, 배포 계정을 `docker` 그룹에 넣는다. `flock`, `git`이 없으면 패키지로 설치한다.
+2. 디렉터리와 저장소:
+   ```bash
+   서버$ mkdir -p ~/bongpal/backups && chmod 700 ~/bongpal ~/bongpal/backups
+   서버$ test -d ~/bongpal/app/.git || git clone https://github.com/exijn/bongpal.git ~/bongpal/app
+   서버$ git -C ~/bongpal/app remote -v && git -C ~/bongpal/app status --short   # 있으면: 원격과 변경 확인
+   ```
+   이미 있던 `~/bongpal/app`에 커밋 안 된 변경이 있으면 지우지 말고 내용부터 확인한다.
+3. `~/bongpal/run-deploy.sh` (저장소 밖 고정 스크립트). 이미 있으면 아래 내용과 같은지 비교하고, 다르면
+   백업(`cp run-deploy.sh run-deploy.sh.bak`)한 뒤 바꾼다.
    ```bash
    #!/usr/bin/env bash
    set -euo pipefail
@@ -60,28 +103,120 @@ GitHub Actions (deploy job)
    export BONGPAL_LAST_GOOD_FILE="$HOME/bongpal/.last_good_sha"
    exec bash "$REPO_DIR/deploy/deploy.sh"
    ```
+   ```bash
+   서버$ chmod 700 ~/bongpal/run-deploy.sh
+   ```
 
-6. `~/bongpal/app/.env` 생성: `.env.example`을 복사하고 값은 비워 둔 채 권한을 `chmod 600`으로
-   설정한다. 값은 서버 관리자가 직접 채운다 — 에이전트는 이 파일을 읽거나 출력하지 않는다.
-7. 이 PC의 `known_hosts`에 있는 서버 호스트 키를 그대로 `DEPLOY_KNOWN_HOSTS` 시크릿 값으로 쓴다
-   (새로 스캔하지 않음 — 이미 신뢰하는 값을 재사용).
-8. GitHub repo secrets: `DEPLOY_HOST`, `DEPLOY_PORT`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`,
-   `DEPLOY_KNOWN_HOSTS`. GitHub repo variables: `DEPLOY_ENABLED`(기본 미설정 = 배포 건너뜀),
-   `DEPLOY_PATH`(`~/bongpal/app`, 기록용).
-9. `.env`를 채우기 전까지 `DEPLOY_ENABLED`는 설정하지 않는다. 값을 다 채웠다는 확인을 받은 뒤
-   `DEPLOY_ENABLED=true`로 설정하고 첫 배포 결과를 확인한다.
+## 4. `.env` (서버에만)
 
-## 복구
+```bash
+서버$ test -f ~/bongpal/app/.env && cut -d= -f1 ~/bongpal/app/.env     # 있으면 변수 이름만 확인(값 출력 금지)
+서버$ test -f ~/bongpal/app/.env || cp ~/bongpal/app/.env.example ~/bongpal/app/.env
+서버$ chmod 600 ~/bongpal/app/.env && nano ~/bongpal/app/.env
+```
 
-- `deploy/deploy.sh`는 빌드/기동/헬스체크가 실패하면 자동으로 이전 커밋 + 가장 최근 DB 백업으로
-  되돌리려 시도한다.
-- 자동 복구마저 실패하면 서버에 **상태 확인 목적으로만** 직접 접속해 `docker compose logs`,
-  `~/bongpal/backups/`의 백업 목록을 확인한다. 배포는 여전히 GitHub Actions로만 한다.
-- 백업은 최근 10개만 보관한다.
+- 필수: `DISCORD_BOT_TOKEN`, `SERVER`(길드 이름), `MEMBER_ROLE`(학생회 역할 이름, 전원이면 `everyone`),
+  `ADMIN_ROLES`(쉼표), `OUTPUT_CHANNEL`(출력 채널 이름의 일부).
+- `EXCLUDED_CHANNELS`는 **최초 실행 때 한 번만** DB에 들어간다. 이후 변경은 `/channel exclude|include`로 한다.
+- 처음에는 `AI_PROVIDER=mock`으로 둔다(9단계에서 codex로 바꾼다).
+- `.env` 내용을 채팅, 이슈, 커밋에 붙여 넣지 않는다.
+- Discord 개발자 포털: Message Content Intent 켜기, Server Members/Presence 끄기. 봇 권한은 View Channels,
+  Send Messages, Embed Links, Read Message History. 봇은 지정 서버 외의 서버를 무시한다.
 
-## 문서만 바뀐 push
+## 5. 배포 전용 SSH 키
 
-deploy job은 한 번에 하나만 실행된다(`concurrency: deploy-production`). 대기 중인 배포가 새 push로
-대체될 수 있으므로, 문서만 바뀌었는지는 서버의 `deploy.sh`가 마지막으로 성공 배포된 커밋
-(`~/bongpal/.last_good_sha`)과 비교해 판단한다. `docs/` 또는 루트 `*.md`만 바뀌었으면 컨테이너를 다시
-만들지 않고, Actions 요약에 "배포 건너뜀"으로 남는다.
+이미 `grep -c bongpal-deploy ~/.ssh/authorized_keys`가 1이고 GitHub 시크릿 `DEPLOY_SSH_KEY`가 그 키라는 것을
+알고 있으면 건너뛴다. 모르거나 개인키가 없으면 새로 만든다(기존 줄은 새 줄을 넣은 뒤 지운다).
+
+```bash
+PC$ ssh-keygen -t ed25519 -f ~/.ssh/bongpal_deploy -N "" -C bongpal-deploy   # 저장소 밖에 둔다
+서버$ cp ~/.ssh/authorized_keys ~/.ssh/authorized_keys.bak
+서버$ echo 'command="/home/<계정>/bongpal/run-deploy.sh",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,no-user-rc <bongpal_deploy.pub 내용>' >> ~/.ssh/authorized_keys
+```
+
+이 키로 접속하면 어떤 명령을 보내도 `run-deploy.sh`만 실행된다. 손으로 접속해 시험하지 않는다(그 자체가
+배포다). 첫 시험은 8단계의 Actions 실행이다.
+
+## 6. GitHub 시크릿과 변수
+
+```bash
+PC$ gh secret list        # DEPLOY_HOST, DEPLOY_PORT, DEPLOY_USER, DEPLOY_SSH_KEY, DEPLOY_KNOWN_HOSTS
+PC$ gh variable list      # DEPLOY_ENABLED=false, DEPLOY_PATH
+```
+
+시크릿 값은 읽을 수 없으므로, 서버나 키가 바뀌었거나 확실하지 않으면 다시 넣는다.
+
+```bash
+PC$ gh secret set DEPLOY_HOST --body '<주소>'
+PC$ gh secret set DEPLOY_PORT --body '<포트>'
+PC$ gh secret set DEPLOY_USER --body '<계정>'
+PC$ gh secret set DEPLOY_SSH_KEY < ~/.ssh/bongpal_deploy
+PC$ ssh-keyscan -p <포트> <주소> 2>/dev/null > /tmp/bongpal_known_hosts
+PC$ ssh-keygen -lf /tmp/bongpal_known_hosts        # 1단계에서 확인한 지문과 같은지 대조
+PC$ gh secret set DEPLOY_KNOWN_HOSTS < /tmp/bongpal_known_hosts && rm /tmp/bongpal_known_hosts
+```
+
+Actions에는 배포용 SSH 정보 말고 다른 비밀값(토큰, ChatGPT 로그인)을 넣지 않는다.
+
+## 7. 배포 켜기
+
+```bash
+PC$ gh variable set DEPLOY_ENABLED --body true
+PC$ gh workflow run ci.yml --ref main          # 코드 변경 없이 배포 job 실행
+PC$ gh run watch $(gh run list --workflow ci.yml --limit 1 --json databaseId -q '.[0].databaseId')
+```
+
+## 8. 첫 배포 확인
+
+- Actions 실행 요약이 "배포 완료"인지 본다. "배포 건너뜀"이나 "실패"를 성공으로 보지 않는다.
+- 서버 상태 확인(접속은 확인 목적만):
+  ```bash
+  서버$ cd ~/bongpal/app && docker compose ps            # STATUS가 healthy
+  서버$ docker compose logs --tail 50 bongpal            # "설정 해석 완료", "박봉팔 Discord 연결 완료"
+  서버$ cat ~/bongpal/.last_good_sha
+  ```
+- 로그에 "설정 해석 실패"가 있으면 `.env`의 이름을 고친 뒤 `docker compose up -d`로 다시 만든다.
+- Discord에서 `/status`(관리자), `/todo`를 실행해 본다.
+
+## 9. Codex 로그인 (박봉팔 전용 계정)
+
+컨테이너 안 `bongpal-ai` 사용자로 로그인한다. 인증 파일은 `bongpal_codex-home` 볼륨에만 남고, 봇 사용자는
+읽을 수 없다. ChatGPT 보안 설정에서 기기 코드 로그인을 먼저 허용해야 한다.
+
+```bash
+서버$ cd ~/bongpal/app
+서버$ docker compose exec -u bongpal-ai -e HOME=/home/bongpal-ai bongpal codex login --device-auth
+서버$ docker compose exec -u bongpal-ai -e HOME=/home/bongpal-ai bongpal codex login status
+서버$ docker compose exec bongpal sudo -n -H -u bongpal-ai /usr/local/bin/codex --version   # 봇 사용자 경로 확인
+```
+
+그다음 `.env`에서 `AI_PROVIDER=codex`로 바꾸고 컨테이너를 다시 만든다(코드 배포가 아니라 설정 적용).
+
+```bash
+서버$ nano .env && docker compose up -d && docker compose ps
+```
+
+Discord에서 `/sync`를 한 번 실행하고 `/status`에서 analyze 단계가 OK인지 본다. `AI_AUTH`면 로그인을 다시,
+`AI_USAGE_LIMIT`면 한도가 풀릴 때까지 기다린다(유료 API로 바꾸지 않는다). `AI_UNAVAILABLE`이 계속되면
+`docker compose logs`로 확인한다. 컨테이너 안에서 Codex 샌드박스(bubblewrap)가 안 뜰 수 있다(CI 러너에서도
+안 떴다). 이때 샌드박스를 끄는 설정으로 바꾸지 말고 `docs/CHECKLIST.md`의 해당 항목대로 확인한다.
+
+## 10. 실제 동작 확인
+
+`docs/CHECKLIST.md`를 위에서부터 체크한다. 특히 비공개 채널이 수집 대상에 없는지(`/channel list`의 자동 제외),
+첫 아침/저녁 브리핑, `/review` 버튼, `/channel exclude`를 확인한다.
+
+## 롤백과 비상 조치
+
+- **자동 롤백**: 배포가 준비 확인에 실패하면 `deploy.sh`가 이전 커밋과 이번 배포 직전 DB 백업으로 되돌린다.
+  Actions 요약이 "이전 버전으로 되돌림"이면 서버는 이전 버전으로 돌고 있다. 원인을 고쳐 다시 push한다.
+- **코드 되돌리기(권장)**: 문제 커밋을 `git revert`해서 main에 push한다. 배포는 항상 Actions로 한다.
+- **배포 멈추기**: `gh variable set DEPLOY_ENABLED --body false`.
+- **봇 멈추기(비상)**: `서버$ cd ~/bongpal/app && docker compose stop`. 다시 켤 때 `docker compose up -d`.
+- **DB를 특정 백업으로 복구**: `deploy/restore.sh`가 현재 DB를 먼저 백업하고, 봇을 멈춘 뒤 이미지 안
+  Python으로 복구하고(남은 `-wal`/`-shm` 삭제), 다시 켠다.
+  ```bash
+  서버$ ls -1t ~/bongpal/backups/
+  서버$ bash ~/bongpal/app/deploy/restore.sh ~/bongpal/backups/<백업 파일>
+  ```
+- `docker compose down -v`, `docker volume rm`은 DB와 Codex 인증을 지우므로 쓰지 않는다.

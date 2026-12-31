@@ -106,6 +106,8 @@ class CodexProvider(AIProvider):
             "--skip-git-repo-check",
             "--ignore-user-config",
             "--ignore-rules",
+            "--web-search",
+            "disabled",
             "--color",
             "never",
             "--cd",

@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # 첫 배포처럼 코드 변경 없이 배포 job을 돌릴 때: gh workflow run ci.yml --ref main
+  workflow_dispatch:
 
 jobs:
   test:
@@ -46,7 +48,7 @@ jobs:
   deploy:
     needs: [test, image]
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     environment: production
     # 배포는 한 번에 하나만. 진행 중인 배포는 취소하지 않는다(중간에 끊기면 롤백도 끊긴다).
     # 대기 중이던 배포가 새 push로 대체돼도 서버는 항상 origin/main 전체를 배포하고, 문서만

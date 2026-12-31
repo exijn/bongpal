@@ -5,7 +5,8 @@ Mock으로만 확인했으므로, 배포 당일 `docs/DEPLOY.md` 순서대로 �
 
 ## 배포와 운영
 
-- [ ] Docker 이미지가 서버에서 빌드된다 (개발 PC에 Docker가 없어 빌드를 한 번도 실행하지 못했다).
+- [ ] Docker 이미지가 서버에서 빌드된다 (GitHub Actions 러너에서는 빌드와 `deploy/image-check.sh` 점검이
+      통과했다. 서버에서는 아직 안 해 봤다).
 - [ ] 컨테이너 HEALTHCHECK가 봇 연결 후 `healthy`가 된다 (`docker inspect` 확인).
 - [ ] 첫 배포 결과가 Actions 요약에 "배포 완료"로 나오고 `~/bongpal/.last_good_sha`가 생긴다.
 - [ ] 일부러 실패하는 커밋(예: 잘못된 토큰)을 배포하면 크래시 루프가 감지되고 이전 버전으로 되돌아간다.
@@ -14,6 +15,9 @@ Mock으로만 확인했으므로, 배포 당일 `docs/DEPLOY.md` 순서대로 �
 - [ ] 문서만 바꾼 push가 Actions 요약에 "배포 건너뜀 (문서만 변경)"으로 나온다.
 - [ ] 두 push를 연달아 하면 두 번째 deploy job이 첫 번째가 끝날 때까지 기다린다.
 - [ ] 서버의 `run-deploy.sh`가 `flock`을 잡는다 (`flock`이 설치돼 있는지 포함).
+- [ ] `bash deploy/backup.sh`가 `~/bongpal/backups/manual_*.db`를 만들고, `deploy/restore.sh`로 그 파일을
+      복구할 수 있다 (서버 계정 UID가 1000이 아니어도).
+- [ ] 컨테이너를 `docker compose up -d --force-recreate`로 다시 만들어도 업무와 Codex 로그인이 유지된다.
 
 ## Discord 연결과 수집
 
@@ -53,8 +57,10 @@ Mock으로만 확인했으므로, 배포 당일 `docs/DEPLOY.md` 순서대로 �
 - [ ] 봇 사용자로 `sudo -n -H -u bongpal-ai /usr/local/bin/codex --version`이 비밀번호 없이 실행된다.
 - [ ] 봇 사용자는 `/home/bongpal-ai/.codex/auth.json`을, `bongpal-ai`는 `/data`와 봇의
       `/proc/<pid>/environ`을 읽을 수 없다.
-- [ ] `AI_PROVIDER=codex`로 `/sync` 한 번이 성공한다. 컨테이너 안에서 read-only 샌드박스(bubblewrap)가
-      시작되지 않아 실패하면 샌드박스를 끄지 말고 원인을 확인한다(user namespace 허용 여부).
+- [ ] `AI_PROVIDER=codex`로 `/sync` 한 번이 성공한다.
+- [ ] 서버 컨테이너에서 `docker compose exec bongpal sudo -n -H -u bongpal-ai /usr/local/bin/codex sandbox -- /bin/true`
+      결과를 확인한다. CI 러너에서는 시작되지 않았다. 안 되더라도 분석은 될 수 있지만(명령을 실행하지 않으므로),
+      샌드박스를 살리려고 컨테이너 보안 옵션을 풀지는 말고 결과를 보고 다시 정한다.
 - [ ] 로그아웃 상태, 사용 한도 상태에서 `/status`에 각각 AUTH, USAGE_LIMIT로 보인다 (stderr 패턴 분류가
       실제 문구와 맞는지).
 

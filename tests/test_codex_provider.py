@@ -60,6 +60,7 @@ async def test_success_uses_argv_stdin_schema_output_file_and_empty_workdir(fake
     ):
         assert flag in argv
     assert argv[argv.index("--sandbox") + 1] == "read-only"
+    assert argv[argv.index("--web-search") + 1] == "disabled"
     assert argv[-1] == "-"  # 프롬프트는 인자가 아니라 stdin으로
     assert "프롬프트 본문" not in " ".join(argv)
     assert rec["stdin"] == "프롬프트 본문"

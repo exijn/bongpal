@@ -154,9 +154,11 @@ restore_db() {
     return 0
   fi
   docker compose stop bongpal || true
+  # 백업 파일은 서버 계정 전용(600)이라 컨테이너에 마운트하지 않고 stdin으로 넣는다.
+  docker compose run --rm --no-deps -T bongpal sh -c 'cat > /data/_restore.db' <"$BACKUP_FILE"
   docker compose run --rm --no-deps -T \
-    -v "$BACKUP_DIR:/backup:ro" \
-    bongpal python - restore "/backup/$BACKUP_NAME" "$DB_IN_CONTAINER" <"$DBTOOL"
+    bongpal python - restore /data/_restore.db "$DB_IN_CONTAINER" <"$DBTOOL"
+  docker compose run --rm --no-deps -T bongpal rm -f /data/_restore.db
 }
 
 backup_db

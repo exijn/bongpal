@@ -4,10 +4,9 @@
 
 ## 현재 상태
 
-- 완료: T1, T2, 사전 수정 (a)(b)(c), T3, T4, T5, T6, T7, T8, T9, T10
-- 다음 단계: T11 운영 준비. CI에 Docker 이미지 빌드/점검 job 추가(서버 없이 Dockerfile 검증), 백업 명령
-  (`python -m bongpal.dbtool`)과 복구 절차, README(설정, Codex 로그인, 실행, 백업, 복구, 문제 해결),
-  `docs/DEPLOY.md`를 한 번에 배포하는 순서 가이드로 다시 쓴다.
+- 완료: T1, T2, 사전 수정 (a)(b)(c), T3, T4, T5, T6, T7, T8, T9, T10, T11
+- 다음 단계: T12 최종 점검. 수집부터 게시까지 통합 테스트(가짜 Discord + Mock), 전체 코드 보안 검토,
+  git 기록의 비밀값/개인정보 검사, `docs/CHECKLIST.md` 정리.
 - 배포: `DEPLOY_ENABLED=false`로 고정돼 있다. 서버, Discord 토큰, Codex 로그인 없이 개발 중이다.
   배포 당일에 `docs/DEPLOY.md` 순서대로 한 번에 켠다. 그 전에는 `true`로 바꾸지 않는다.
 
@@ -20,7 +19,8 @@
   PYTHONPATH="src;.venv/Lib/site-packages" <uv가 설치한 python.exe> -m pytest
   ```
   CI(ubuntu)는 원래대로 `uv run`을 쓴다.
-- Docker가 없다. Docker 빌드와 컨테이너 동작은 확인하지 못했다 (CHECKLIST 참고).
+- Docker가 없다. 대신 GitHub Actions `image` job이 이미지를 빌드하고 `deploy/image-check.sh`로 점검한다.
+  실제 서버의 Docker 동작은 확인하지 못했다 (CHECKLIST 참고).
 - `tests/test_deploy_script.py`는 Git Bash로 `deploy/deploy.sh`를 가짜 docker와 함께 실행한다.
 
 ## 작업 기록
@@ -111,3 +111,14 @@
   작업 정리. `main.py`: Provider/Pipeline/Scheduler 연결, `/sync` 연결.
 - 실행한 검증: ruff check, ruff format --check, pytest 179개 통과 (로컬).
 - 확인 못 함: 실제 시각에 APScheduler가 도는지, docker stop 시 정상 종료 로그 (CHECKLIST).
+
+### T11 운영 준비
+
+- CI `image` job + `deploy/image-check.sh`: 이미지 빌드, 사용자/sudo/파일/`/proc` 분리, 설정 누락 처리,
+  헬스체크, dbtool, compose 볼륨 유지, `restore.sh` 복구를 실제 Docker에서 점검. Codex 샌드박스는 참고로만 출력.
+- `deploy/backup.sh`(수동 온라인 백업), `deploy/restore.sh`(현재 DB 백업 → 정지 → stdin으로 복구 → 재기동),
+  deploy.sh 롤백 복구도 stdin 방식으로 변경. compose에 `image:` 이름, `stop_grace_period`.
+- README 완성, `docs/DEPLOY.md`를 배포 당일 순서 가이드로 전면 재작성(각 단계 "있으면 확인, 없으면 만들기").
+- `workflow_dispatch` 추가(첫 배포용), codex `--web-search disabled`, 프롬프트에 도구 사용 금지 규칙.
+- 실행한 검증: ruff check, ruff format --check, pytest 로컬 통과, Actions test/image job 결과는 아래 줄에 기록.
+- 확인 못 함: 실제 서버에서의 빌드/배포/복구, 컨테이너 안 Codex 샌드박스 (CHECKLIST).

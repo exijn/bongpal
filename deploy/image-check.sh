@@ -86,11 +86,43 @@ fi
 compose down -v >/dev/null 2>&1 || true
 rm -rf "$workdir"
 
+echo "== 복구 스크립트(deploy/restore.sh)가 실제 볼륨의 DB를 바꾸는지"
+tmpd="$(mktemp -d)"
+python3 - "$tmpd/backup.db" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("CREATE TABLE t (v)")
+c.execute("INSERT INTO t VALUES (42)")
+c.commit()
+PY
+chmod 600 "$tmpd/backup.db"
+created_env=""
+if [ ! -f .env ]; then
+  printf 'DISCORD_BOT_TOKEN=x\nSERVER=x\nMEMBER_ROLE=x\nADMIN_ROLES=x\nOUTPUT_CHANNEL=x\n' >.env
+  created_env=1
+fi
+export COMPOSE_PROJECT_NAME=bongpal-restore-ci
+check_restored() {
+  docker compose run --rm --no-deps -T bongpal python -c \
+    "import sqlite3; print(sqlite3.connect('/data/bongpal.db').execute('select v from t').fetchone()[0])"
+}
+if BONGPAL_REPO_DIR="$PWD" bash deploy/restore.sh "$tmpd/backup.db" >/dev/null 2>&1 \
+  && check_restored | grep -q 42; then
+  pass "restore.sh로 복구"
+else
+  fail "restore.sh 복구 실패"
+fi
+docker compose down -v >/dev/null 2>&1 || true
+unset COMPOSE_PROJECT_NAME
+[ -n "$created_env" ] && rm -f .env
+rm -rf "$tmpd"
+
 echo "== (참고) 컨테이너 안 Codex 샌드박스"
-if run "$IMAGE" sudo -n -H -u bongpal-ai /usr/local/bin/codex sandbox -- /bin/true >/dev/null 2>&1; then
+if sandbox_out="$(run "$IMAGE" sudo -n -H -u bongpal-ai /usr/local/bin/codex sandbox -- /bin/true 2>&1)"; then
   echo "INFO: CI 러너에서 codex 샌드박스가 시작됨"
 else
   echo "WARN: CI 러너에서 codex 샌드박스가 시작되지 않음. 서버에서 다시 확인해야 한다 (CHECKLIST)."
+  echo "$sandbox_out" | head -n 8 | sed 's/^/  | /'
 fi
 
 exit "$FAILED"
