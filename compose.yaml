@@ -1,0 +1,14 @@
+name: bongpal
+
+services:
+  bongpal:
+    build: .
+    restart: unless-stopped
+    init: true
+    env_file:
+      - .env
+    volumes:
+      - bongpal-data:/data
+
+volumes:
+  bongpal-data:
