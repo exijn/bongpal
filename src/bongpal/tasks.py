@@ -488,6 +488,7 @@ def update_task(
     now: datetime,
     expected_version: int | None = None,
     proposal_id: int | None = None,
+    _undo: bool = False,
 ) -> Task:
     if actor.type == "ai":
         raise PermissionDenied("AI는 업무를 직접 바꿀 수 없어요")
@@ -511,7 +512,7 @@ def update_task(
         diff = {k: v for k, v in values.items() if current[k] != v}
         if not diff:
             return task
-        if "status" in diff:
+        if "status" in diff and not _undo:
             _check_transition("task", task.status, diff["status"])
 
         for key, new in diff.items():
@@ -539,6 +540,35 @@ def update_task(
         updated = get_task(conn, task_id, include_hidden=True)
     assert updated is not None
     return updated
+
+
+def last_status_change(conn: sqlite3.Connection, task_id: int) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM change_log WHERE item_type = 'task' AND item_id = ? AND field = 'status'"
+        " ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+
+
+def undo_completion(
+    conn: sqlite3.Connection, task_id: int, *, actor: Actor, now: datetime, expected_version: int
+) -> Task:
+    """방금 한 완료를 이전 상태로 되돌린다. 그 뒤로 업무가 바뀌었으면 거절한다.
+
+    되돌린 것도 `change_log`에 새 변경으로 남는다. 막힘에서 완료한 업무도 막힘으로 돌아간다.
+    """
+    with transaction(conn):
+        task = get_task(conn, task_id)
+        if task is None:
+            raise TaskError("업무를 찾을 수 없어요")
+        if not can_modify_task(task, actor):
+            raise PermissionDenied("이 업무는 담당자나 관리자만 바꿀 수 있어요")
+        last = last_status_change(conn, task_id)
+        if task.version != expected_version or task.status != "COMPLETED" or last is None:
+            raise TaskError("완료한 뒤에 업무가 바뀌어서 되돌릴 수 없어요")
+        return update_task(
+            conn, task_id, {"status": last["old_value"]}, actor=actor, now=now, _undo=True
+        )
 
 
 def update_event(

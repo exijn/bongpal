@@ -3,7 +3,7 @@
 - 단계마다 `run_log`에 시작/끝/오류를 남긴다. 같은 run_key로 다시 돌면 이미 OK인 단계는 건너뛰고
   실패한 단계부터 이어 간다. 그래서 게시만 실패했으면 AI를 다시 부르지 않는다.
 - AI 응답은 `analysis_results`에 먼저 저장하고, 반영과 "분석 완료" 표시를 한 트랜잭션에서 한다.
-- 게시 전에 출력 채널의 최근 봇 메시지에서 이번 브리핑 표식을 찾아 이미 올라간 조각은 건너뛴다.
+- 게시 전에 출력 채널의 최근 봇 메시지에서 이번 브리핑 표식을 찾아 이미 올라갔으면 건너뛴다.
   게시 직후 기록 전에 봇이 죽어도 중복 게시하지 않는다.
 - 잠금은 프로세스 메모리(asyncio.Lock)에만 있다. 강제 종료되면 함께 사라지므로 영구히 남지 않는다.
   시작할 때 RUNNING으로 남은 기록은 INTERRUPTED 실패로 정리한다.
@@ -20,16 +20,16 @@ import json
 import logging
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from bongpal import briefing, collector
 from bongpal.ai.apply import BatchContext, apply_result
 from bongpal.ai.context import build_batches
 from bongpal.ai.provider import AIProvider, ProviderError
-from bongpal.commands import Reply
 from bongpal.db import transaction
 from bongpal.timeutil import iso
+from bongpal.ui import Reply
 
 logger = logging.getLogger("bongpal.pipeline")
 
@@ -102,13 +102,6 @@ def recover_interrupted(conn: sqlite3.Connection, now: datetime) -> int:
             (iso(now),),
         )
     return cur.rowcount
-
-
-def last_post_time(conn: sqlite3.Connection) -> str | None:
-    row = conn.execute(
-        "SELECT MAX(finished_at) FROM run_log WHERE stage = 'post' AND status = 'OK'"
-    ).fetchone()
-    return row[0] if row and row[0] else None
 
 
 # --- 파이프라인 ---------------------------------------------------------------------
@@ -241,50 +234,32 @@ class Pipeline:
         if not resolution.ok or resolution.output_channel_id is None:
             raise StageError("CONFIG")
         channel_id = resolution.output_channel_id
-        now = self.now()
         try:
-            if kind == "morning":
-                since = last_post_time(self.conn) or iso(now - timedelta(hours=12))
-                b = briefing.build_morning(
-                    self.conn,
-                    resolution.guild_id,
-                    now,
-                    self.settings.tz,
-                    run_key,
-                    new_since=since,
-                    analysis_failed=analysis_failed,
-                )
-            else:
-                b = briefing.build_evening(
-                    self.conn,
-                    resolution.guild_id,
-                    now,
-                    self.settings.tz,
-                    run_key,
-                    analysis_failed=analysis_failed,
-                )
+            b = briefing.build(
+                kind,
+                self.conn,
+                resolution.guild_id,
+                self.now(),
+                self.settings.tz,
+                briefing.marker(run_key),
+                analysis_failed=analysis_failed,
+            )
         except Exception:
             logger.exception("브리핑 생성 실패")
-            b = briefing.Briefing(
-                chunks=[f"{briefing.GENERIC_FAILURE_TEXT}\n{briefing.marker(run_key, 1, 1)}"]
-            )
+            b = briefing.Briefing(briefing.failure_message(run_key))
 
         try:
             recent = await self.port.recent_bot_messages(channel_id, 50)
         except Exception:
             raise StageError("POST_CHECK") from None
-        already = briefing.find_posted(recent, run_key)
-        posted = 0
-        for index, chunk in enumerate(b.chunks, 1):
-            if index in already:
-                continue
+        already = briefing.is_posted(recent, run_key)
+        if not already:
             try:
-                await self.port.post(channel_id, chunk)
+                await self.port.post(channel_id, b.message)
             except Exception:
                 raise StageError("POST") from None
-            posted += 1
         collector.mark_announced(self.conn, b.announced_source_ids)
-        return {"chunks": len(b.chunks), "posted": posted, "already": len(already)}
+        return {"posted": int(not already), "already": int(already)}
 
     # --- 실행 -------------------------------------------------------------------
 
@@ -406,10 +381,9 @@ class Pipeline:
             if resolution.output_channel_id is None:
                 return False
             recent = await self.port.recent_bot_messages(resolution.output_channel_id, 50)
-            if briefing.find_posted(recent, run_key):
+            if briefing.is_posted(recent, run_key):
                 return False
-            text = f"{briefing.GENERIC_FAILURE_TEXT}\n{briefing.marker(run_key, 1, 1)}"
-            await self.port.post(resolution.output_channel_id, text)
+            await self.port.post(resolution.output_channel_id, briefing.failure_message(run_key))
             return True
         except Exception:
             logger.exception("실패 안내 게시 실패")

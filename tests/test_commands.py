@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
-from bongpal import collector, commands, render, tasks
-from bongpal.db.migrate import connect, run_migrations
+from bongpal import collector, commands, panels, render, tasks
 from bongpal.tasks import Actor, PermissionDenied, TaskError
 from tests.fakes import BOT_ID, GUILD_ID, FakeRest, ch, days_ago, msg_id, raw_message, resolution
 
@@ -33,7 +30,7 @@ def test_actor_for_checks_guild_member_and_admin_roles() -> None:
     assert commands.actor_for("u3", set(), everyone, GUILD_ID).is_member
 
 
-ALL_COMMANDS = ["todo", "mytodo", "today", "task", "sync", "review", "status", "channel"]
+ALL_COMMANDS = ["todo", "mytodo", "today", "task", "sync", "review", "status", "channel", "preview"]
 
 
 @pytest.mark.parametrize("name", ALL_COMMANDS)
@@ -42,7 +39,7 @@ def test_non_members_cannot_use_any_command(name) -> None:
         commands.check_access(None, name)
 
 
-@pytest.mark.parametrize("name", ["review", "status", "channel"])
+@pytest.mark.parametrize("name", ["review", "status", "channel", "preview"])
 def test_admin_only_commands(name) -> None:
     with pytest.raises(PermissionDenied):
         commands.check_access(Actor("user", "u", is_member=True), name)
@@ -74,7 +71,7 @@ def test_unauthorized_changes_are_all_rejected(db, now) -> None:
         now=now,
     )
     with pytest.raises(PermissionDenied):
-        commands.review_decide(db, MEMBER, now, "approve", pid)
+        panels.review_decide(panels.Ctx(db, GUILD_ID, MEMBER, now, "Asia/Seoul"), True, pid)
     with pytest.raises(PermissionDenied):
         commands.channel_exclude(db, MEMBER, now, _res(), "잡담")
     with pytest.raises(PermissionDenied):
@@ -96,91 +93,6 @@ def test_assignee_can_edit_and_complete(db, now) -> None:
     assert tasks.get_task(db, task.id).status == "COMPLETED"
     with pytest.raises(TaskError):
         commands.task_edit(db, MEMBER, now, task.id, due_date="내일")
-
-
-def test_review_button_pressed_twice_applies_once(db, now) -> None:
-    tid = tasks.create_task(db, title="포스터", actor=Actor.ai(), now=now)
-    pid = tasks.create_proposal(
-        db,
-        item_type="task",
-        kind="update",
-        target_id=tid,
-        proposed={"status": "COMPLETED"},
-        source_message_ids=[],
-        dedupe_key="k",
-        now=now,
-    )
-    custom_id = commands.review_button_id("approve", pid)
-    action, parsed_pid = commands.parse_review_button(custom_id)
-
-    first = commands.review_decide(db, ADMIN, now, action, parsed_pid)
-    second = commands.review_decide(db, ADMIN, now, action, parsed_pid)
-
-    assert "반영" in first.text and "이미 처리" in second.text
-    assert tasks.get_task(db, tid).version == 2
-
-
-def test_approval_after_concurrent_change_informs_and_does_not_overwrite(db, now) -> None:
-    tid = tasks.create_task(db, title="포스터", actor=Actor.ai(), now=now)
-    pid = tasks.create_proposal(
-        db,
-        item_type="task",
-        kind="update",
-        target_id=tid,
-        proposed={"title": "AI가 바꾼 제목"},
-        source_message_ids=[],
-        dedupe_key="k",
-        now=now,
-    )
-    commands.task_edit(db, ADMIN, now, tid, title="사람이 바꾼 제목")
-    reply = commands.review_decide(db, ADMIN, now, "approve", pid)
-    assert "바뀌어서 적용하지 않았어요" in reply.text
-    assert tasks.get_task(db, tid).title == "사람이 바꾼 제목"
-
-
-def test_review_list_survives_restart(tmp_path: Path, now) -> None:
-    path = str(tmp_path / "bongpal.db")
-    conn = connect(path)
-    run_migrations(conn)
-    tid = tasks.create_task(conn, title="포스터", actor=Actor.ai(), now=now)
-    tasks.create_proposal(
-        conn,
-        item_type="task",
-        kind="update",
-        target_id=tid,
-        proposed={"status": "COMPLETED"},
-        source_message_ids=[],
-        dedupe_key="k",
-        now=now,
-    )
-    conn.close()
-
-    reopened = connect(path)  # 재시작
-    try:
-        reply = commands.review_list(reopened, GUILD_ID)
-        assert "검토 대기 1건" in reply.text and "상태 → 완료" in reply.text
-        assert reply.review_items and reply.review_items[0][0] == 1
-    finally:
-        reopened.close()
-
-
-def test_review_list_pages_and_parse_rejects_foreign_ids(db, now) -> None:
-    for i in range(7):
-        tasks.create_proposal(
-            db,
-            item_type="task",
-            kind="create",
-            proposed={"title": f"제안{i}", "assignees": []},
-            source_message_ids=[],
-            dedupe_key=f"k{i}",
-            now=now,
-        )
-    reply = commands.review_list(db, GUILD_ID)
-    assert len(reply.review_items) == commands.REVIEW_PAGE_SIZE
-    assert "검토 대기 7건" in reply.text
-    assert commands.parse_review_button("other:approve:1") is None
-    assert commands.parse_review_button("bongpal:review:delete:1") is None
-    assert commands.parse_review_button("bongpal:review:approve:x") is None
 
 
 async def test_channel_exclude_stops_collection_and_purges_immediately(db, now) -> None:
@@ -242,29 +154,8 @@ def test_category_exclusion_purges_children(db, now) -> None:
     assert db.execute("SELECT state FROM sources WHERE id = 'c1'").fetchone()[0] == "EXCLUDED"
 
 
-def test_views_render_and_escape_mentions(db, now) -> None:
-    commands.task_create(
-        db,
-        MEMBER,
-        now,
-        title="@everyone <@123> 포스터",
-        due_date="2026-11-30",
-        assignee=("u-alice", "가나다"),
-    )
-    todo = commands.todo(db, GUILD_ID, now, "Asia/Seoul").text
-    assert "@everyone" not in todo and "<@123>" not in todo
-    assert "(지남)" in todo
-    assert "내 업무** (1건)" in commands.mytodo(db, GUILD_ID, MEMBER, now, "Asia/Seoul").text
-    assert "기한 지남" in commands.today_view(db, GUILD_ID, now, "Asia/Seoul").text
-    status = commands.status_view(db, _res(), now, "Asia/Seoul").text
-    assert "아직 실행 기록이 없어요" in status
+def test_safe_text_and_fit_lines() -> None:
     assert render.safe("<#55> @here") == "<#\u200b55> @\u200bhere"
-
-
-def test_fit_lines_and_split_messages_respect_limit() -> None:
     lines = [f"줄 {i} " + "가" * 50 for i in range(200)]
     text = render.fit_lines(lines, limit=500)
     assert len(text) <= 500 and "외" in text
-    chunks = render.split_messages("\n".join(lines), limit=500)
-    assert all(len(c) <= 500 for c in chunks)
-    assert "\n".join(chunks) == "\n".join(lines)

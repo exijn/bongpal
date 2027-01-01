@@ -16,10 +16,21 @@ from bongpal.ai.provider import (
     ProviderErrorKind,
     create_provider,
 )
+from bongpal.briefing import PostedMessage
 from bongpal.pipeline import Pipeline, recover_interrupted, stage_status
 from bongpal.scheduler import Scheduler
 from bongpal.tasks import Actor
-from tests.fakes import BOT_ID, FakeRest, ch, days_ago, msg_id, raw_message, resolution
+from tests.fakes import (
+    BOT_ID,
+    FakeRest,
+    as_posted,
+    ch,
+    days_ago,
+    flat,
+    msg_id,
+    raw_message,
+    resolution,
+)
 
 SETTINGS = SimpleNamespace(
     tz="Asia/Seoul",
@@ -47,7 +58,7 @@ class FakePort:
         self.conn = conn
         self.rest = FakeRest()
         self.bot_user_id = BOT_ID
-        self.posted: list[str] = []
+        self.posted: list = []
         self.fail_posts = 0
         self.crash_after_post = False
         self.resolve_calls = 0
@@ -56,18 +67,18 @@ class FakePort:
         self.resolve_calls += 1
         return resolution(CHANNELS, collector.excluded_ids(self.conn))
 
-    async def post(self, channel_id: str, content: str) -> None:
+    async def post(self, channel_id: str, message) -> None:
         assert channel_id == "out"
         if self.fail_posts:
             self.fail_posts -= 1
             raise RuntimeError("Discord 503")
-        self.posted.append(content)
+        self.posted.append(message)
         if self.crash_after_post:
             self.crash_after_post = False
             raise Crash()
 
-    async def recent_bot_messages(self, channel_id: str, limit: int) -> list[str]:
-        return list(reversed(self.posted))[:limit]
+    async def recent_bot_messages(self, channel_id: str, limit: int) -> list:
+        return [as_posted(m) for m in reversed(self.posted)][:limit]
 
 
 def _action(mid: str, title: str) -> dict:
@@ -121,8 +132,8 @@ async def test_full_morning_run_collects_analyzes_applies_and_posts(db, now) -> 
     assert [stage_status(db, key, s) for s in ("collect", "analyze", "apply", "post")] == ["OK"] * 4
     [task] = tasks.list_tasks(db)
     assert task.title == "포스터 만들기" and task.source_message_ids == [mid]
-    assert len(port.posted) == 1 and "포스터 만들기" in port.posted[0]
-    assert port.posted[0].endswith(briefing.marker(key, 1, 1))
+    assert len(port.posted) == 1 and "포스터 만들기" in flat(port.posted[0])
+    assert port.posted[0].embeds[-1].footer.text.endswith(briefing.marker(key))
     assert collector.pending_messages(db) == []
     assert db.execute("SELECT raw FROM analysis_results").fetchone()[0] is None  # 반영 후 지운다
 
@@ -142,7 +153,7 @@ async def test_production_mock_leaves_messages_pending_for_codex(db, now) -> Non
     assert stage_status(db, "2026-12-01:morning", "analyze") == "SKIPPED"
     assert mock.prompts == [] and collector.ai_calls_on(db, "2026-12-01") == 0
     assert [m["id"] for m in collector.pending_messages(db)] == [mid]
-    assert briefing.FAILURE_NOTICE not in port.posted[0]
+    assert briefing.FAILURE_NOTICE not in flat(port.posted[0])
     assert "꺼져" in (await pipe.sync_reply()).text
 
     pipe.provider = MockProvider(responses=[_action(mid, "포스터 만들기")])  # Codex로 전환
@@ -209,6 +220,19 @@ async def test_crash_after_post_before_record_does_not_duplicate(db, now) -> Non
     assert len(port.posted) == 1  # 중복 게시 없음
 
 
+async def test_old_text_marker_in_channel_prevents_second_post(db, now) -> None:
+    """예전 버전이 올리다 멈춘 브리핑이 있으면 새 버전이 다시 올리지 않는다."""
+    pipe, port = _make(db, now)
+    old = PostedMessage("예전 본문\n-# 박봉팔 브리핑 2026-12-01:morning (1/5)")
+
+    async def recent(channel_id, limit):
+        return [old]
+
+    port.recent_bot_messages = recent
+    outcome = await pipe.run_scheduled("morning")
+    assert outcome.done and port.posted == []
+
+
 async def test_crash_mid_run_leaves_no_permanent_lock(db, now) -> None:
     class CrashingProvider(MockProvider):
         async def analyze(self, prompt: str) -> str:
@@ -235,7 +259,8 @@ async def test_ai_failure_briefs_from_existing_db_with_notice(db, now) -> None:
     outcome = await pipe.run_scheduled("morning")
 
     assert outcome.done and outcome.analysis_failed
-    [text] = port.posted
+    [message] = port.posted
+    text = flat(message)
     assert "기존 업무" in text and briefing.FAILURE_NOTICE in text
     assert "AUTH" not in text
     assert len(collector.pending_messages(db)) == 1  # 분석 못 한 메시지는 다음에 다시
@@ -306,7 +331,7 @@ async def test_channel_exclude_applies_before_next_scheduled_run(db, now) -> Non
     port.rest.calls.clear()
     await pipe.run_scheduled("morning")
     assert "pub" not in port.rest.calls
-    assert "잡담 업무" not in port.posted[-1]
+    assert "잡담 업무" not in flat(port.posted[-1])
 
 
 async def test_scheduler_retries_then_posts_generic_notice(db, now) -> None:
@@ -322,9 +347,12 @@ async def test_scheduler_retries_then_posts_generic_notice(db, now) -> None:
     await sched.run("morning", "2026-12-01:morning")
 
     assert len(retries) == 2
-    assert port.posted == [
-        f"{briefing.GENERIC_FAILURE_TEXT}\n{briefing.marker('2026-12-01:morning', 1, 1)}"
-    ]
+    [notice] = port.posted
+    assert flat(notice) == (
+        f"{briefing.GENERIC_FAILURE_TEXT}\n{briefing.marker('2026-12-01:morning')}"
+    )
+    assert not await pipe.post_failure_notice("2026-12-01:morning")  # 안내도 한 번만
+    assert len(port.posted) == 1
 
 
 async def test_startup_recovers_and_catches_up_missed_run(db, now) -> None:

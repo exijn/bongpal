@@ -5,8 +5,9 @@
 ## 현재 상태
 
 - 완료: T1~T12 전부, 배포 전 수정, 첫 배포(healthy), Codex 로그인, `AI_PROVIDER=codex` 전환, 실제 분석 한 번.
-- 다음 단계: `docs/CHECKLIST.md`의 남은 항목(대부분 사용자가 Discord에서 확인). 첫 분석에서 날짜가 틀린 항목과
-  이미 지난 업무를 어떻게 정리할지 사용자가 정한다. 일정은 고치는 명령이 없다.
+- 완료: 브리핑과 명령 화면을 embed와 버튼으로 개편(`ui.py`, `render.py`, `briefing.py`, `panels.py`).
+- 다음 단계: 사용자가 `/preview`와 `docs/CHECKLIST.md`의 남은 항목을 Discord에서 확인한다. 첫 분석에서 날짜가 틀린
+  7건은 운영 DB에 그대로다(읽기 전용 확인). 고칠지는 사용자가 정한다. 일정은 고치는 명령이 없다.
 - 배포: `DEPLOY_ENABLED=true`. 코드가 바뀐 main push는 자동 배포된다.
 - CI: test(ruff, pytest), image(Docker 빌드 + `deploy/image-check.sh` + `deploy/deploy-check.sh`), deploy(건너뜀).
 
@@ -156,3 +157,12 @@
 - 실행한 검증: ruff check, ruff format --check, pytest 187개 통과(로컬). Actions test, image 통과, 두 번째 배포 `deployed`,
   재배포 뒤 업무와 로그인 유지. 서버의 실제 모델에 가상 메시지를 한 번 보내 v2의 날짜 해석 확인(운영 DB 사용 안 함).
 - 확인 못 함: 정기 브리핑 게시, Discord 명령과 버튼, v2로 한 실제 대화 분석, 서버에서의 롤백과 복구 (CHECKLIST).
+
+### Discord 화면 개편 (2027-01-01)
+
+- 브리핑: 메시지 하나(요약, embed 최대 세 개, 버튼), 꼬리말 표식, 예전 본문 표식 인식. 버튼: 내 업무, 전체 업무(쪽),
+  완료 처리와 되돌리기, 업무 추가 입력 창, 업무 상세. `/todo` `/mytodo` `/today` `/review` `/status`도 같은 모양, `/preview` 추가.
+- 수집, 백필, AI 프롬프트, 기존 업무와 일정은 바꾸지 않았다. DB 구조도 그대로라 migration이 없다.
+- 함께 고친 것: 분석과 게시가 같은 초에 끝나면 방금 만든 업무가 "새 업무" 건수에서 빠지던 문제.
+- 실행한 검증: ruff check, ruff format --check, pytest 217개 통과(로컬).
+- 확인 못 함: 실제 Discord에서 보이는 모양과 버튼 동작(CHECKLIST, `/preview`로 확인).

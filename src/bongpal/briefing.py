@@ -3,8 +3,10 @@
 브리핑은 DB 데이터와 고정 템플릿으로만 만든다. AI가 쓴 글을 그대로 게시하지 않는다
 (제목은 AI가 제안한 값일 수 있지만 멘션/마크다운을 무력화해 한 줄로 넣는다).
 
-각 조각 끝에는 `-# 박봉팔 브리핑 <run_key> (i/n)` 표식을 붙인다. 게시 직후 기록 전에 봇이 죽어도,
-다시 게시하기 전에 출력 채널의 최근 메시지에서 이 표식을 찾아 이미 올라간 조각은 다시 올리지 않는다.
+브리핑 하나는 메시지 하나다: 한 줄 요약 + embed 최대 세 개 + 버튼 한 줄. 마지막 embed의 꼬리말
+끝줄에 `박봉팔 브리핑 <run_key>` 표식을 넣는다. 게시 직후 기록 전에 봇이 죽어도, 다시 게시하기 전에
+출력 채널의 최근 메시지에서 이 표식을 찾아 다시 올리지 않는다. 예전 브리핑의 본문 표식
+(`-# 박봉팔 브리핑 <run_key> (i/n)`)도 알아본다.
 """
 
 from __future__ import annotations
@@ -14,148 +16,171 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from bongpal import collector, render, tasks
+import discord
+
+from bongpal import collector, render, tasks, ui
+from bongpal.timeutil import iso
 
 FAILURE_NOTICE = "오늘 분석 중 문제가 있었어요. `/status`로 확인해 주세요."
 GENERIC_FAILURE_TEXT = "⚠️ " + FAILURE_NOTICE
-MARKER_PREFIX = "-# 박봉팔 브리핑 "
-MARKER_RESERVE = 60
-WEEKDAYS = "월화수목금토일"
+MARKER_PREFIX = "박봉팔 브리핑 "
+OLD_MARKER_PREFIX = "-# " + MARKER_PREFIX
+PREVIEW_FOOTER = "미리보기 · 나만 볼 수 있어요"
+MAX_ITEMS = 5
+KINDS = {"morning": ("☀️", "아침"), "evening": ("🌙", "저녁")}
 
 
 @dataclass
 class Briefing:
-    chunks: list[str]
+    message: ui.Reply
     announced_source_ids: list[str] = field(default_factory=list)
 
 
-def marker(run_key: str, index: int, total: int) -> str:
-    return f"{MARKER_PREFIX}{run_key} ({index}/{total})"
+@dataclass
+class PostedMessage:
+    """출력 채널에 이미 올라간 봇 메시지에서 표식 확인에 필요한 부분."""
+
+    content: str = ""
+    footers: list[str] = field(default_factory=list)
 
 
-def _section(title: str, lines: list[str], empty: str | None = "없어요.") -> list[str]:
-    if not lines and empty is None:
-        return []
-    return ["", f"**{title}**" + (f" ({len(lines)})" if lines else ""), *(lines or [empty])]
+def marker(run_key: str) -> str:
+    return f"{MARKER_PREFIX}{run_key}"
 
 
-def _task_lines(conn, guild_id: str, items: list[tasks.Task], today: date) -> list[str]:
-    return [f"• {render.task_line(conn, guild_id, t, today)}" for t in items]
+def buttons() -> list[list[ui.Button] | ui.Select]:
+    return [
+        [
+            ui.Button("내 업무", "bongpal:brief:my", "primary"),
+            ui.Button("전체 업무", "bongpal:brief:all"),
+            ui.Button("완료 처리", "bongpal:brief:done", "success"),
+            ui.Button("업무 추가", "bongpal:brief:add"),
+        ]
+    ]
 
 
-def _event_lines(conn, guild_id: str, items: list[tasks.Event]) -> list[str]:
-    return [f"• {render.event_line(conn, guild_id, e)}" for e in items]
+def last_post_time(conn: sqlite3.Connection) -> str | None:
+    row = conn.execute(
+        "SELECT MAX(finished_at) FROM run_log WHERE stage = 'post' AND status = 'OK'"
+    ).fetchone()
+    return row[0] if row and row[0] else None
 
 
 def _local_day_bounds(day: date, tz: ZoneInfo) -> tuple[str, str]:
     start = datetime(day.year, day.month, day.day, tzinfo=tz)
-    end = start + timedelta(days=1)
-    return start.astimezone(ZoneInfo("UTC")).isoformat(timespec="seconds"), end.astimezone(
-        ZoneInfo("UTC")
-    ).isoformat(timespec="seconds")
+    return iso(start), iso(start + timedelta(days=1))
 
 
-def _common_tail(conn, analysis_failed: bool) -> tuple[list[str], list[str]]:
-    lines: list[str] = []
-    count = tasks.pending_proposal_count(conn)
-    lines += [
-        "",
-        f"**검토 대기** {count}건" + (" — 관리자는 `/review`로 확인해 주세요." if count else ""),
-    ]
+def _notices(conn: sqlite3.Connection, analysis_failed: bool) -> tuple[list[str], list[str]]:
+    """작은 안내 줄(새 채널, 분석 실패)과 안내한 수집 단위 ID."""
+    lines = []
     new_channels = collector.pending_announcements(conn)
     if new_channels:
-        names = ", ".join(f"#{render.safe(r['name'], 40)}" for r in new_channels)
-        lines += ["", f"**새로 수집을 시작한 채널**: {names}"]
+        shown = ", ".join(f"#{render.safe(r['name'], 25)}" for r in new_channels[:MAX_ITEMS])
+        rest = len(new_channels) - MAX_ITEMS
+        lines.append(f"-# 🆕 새로 모으는 채널: {shown}" + (f" 외 {rest}개" if rest > 0 else ""))
     if analysis_failed:
-        lines += ["", "⚠️ " + FAILURE_NOTICE]
+        lines.append("-# ⚠️ " + FAILURE_NOTICE)
     return lines, [r["id"] for r in new_channels]
 
 
-def _finish(lines: list[str], run_key: str, announced: list[str]) -> Briefing:
-    body = render.split_messages("\n".join(lines), limit=render.DISCORD_LIMIT - MARKER_RESERVE)
-    total = len(body)
-    chunks = [f"{chunk}\n{marker(run_key, i + 1, total)}" for i, chunk in enumerate(body)]
-    return Briefing(chunks=chunks, announced_source_ids=announced)
-
-
-def build_morning(
+def build(
+    kind: str,
     conn: sqlite3.Connection,
     guild_id: str,
     now: datetime,
     tz_name: str,
-    run_key: str,
-    *,
-    new_since: str,
-    analysis_failed: bool = False,
-) -> Briefing:
-    """아침: 오늘 일정, 오늘 마감, 3일 내 마감, 기한 지난 업무, 신규 업무,
-    검토 대기 건수, 새 채널."""
-    tz = ZoneInfo(tz_name)
-    today = now.astimezone(tz).date()
-    t = today.isoformat()
-    open_tasks = tasks.list_tasks(conn)
-    soon_end = (today + timedelta(days=3)).isoformat()
-
-    lines = [f"☀️ **아침 브리핑** {today.month}/{today.day}({WEEKDAYS[today.weekday()]})"]
-    lines += _section("오늘 일정", _event_lines(conn, guild_id, tasks.list_events(conn, t, t)))
-    lines += _section(
-        "오늘 마감", _task_lines(conn, guild_id, [x for x in open_tasks if x.due_date == t], today)
-    )
-    soon = [x for x in open_tasks if x.due_date and t < x.due_date <= soon_end]
-    lines += _section("3일 안에 마감", _task_lines(conn, guild_id, soon, today))
-    overdue = [x for x in open_tasks if x.due_date and x.due_date < t]
-    lines += _section("기한 지난 업무", _task_lines(conn, guild_id, overdue, today), empty=None)
-    created = [
-        x for x in tasks.tasks_created_between(conn, new_since, now.isoformat()) if x.is_open
-    ]
-    lines += _section("새 업무", _task_lines(conn, guild_id, created, today))
-    tail, announced = _common_tail(conn, analysis_failed)
-    return _finish(lines + tail, run_key, announced)
-
-
-def build_evening(
-    conn: sqlite3.Connection,
-    guild_id: str,
-    now: datetime,
-    tz_name: str,
-    run_key: str,
+    footer: str,
     *,
     analysis_failed: bool = False,
 ) -> Briefing:
-    """저녁: 오늘 신규 및 완료, 진행 중, 3일 내 마감, 내일 일정, 검토 대기 건수, 새 채널."""
+    """`footer`는 게시할 때 `marker(run_key)`, 미리보기는 `PREVIEW_FOOTER`다. DB는 읽기만 한다."""
     tz = ZoneInfo(tz_name)
     today = now.astimezone(tz).date()
     t = today.isoformat()
-    start, end = _local_day_bounds(today, tz)
-    open_tasks = tasks.list_tasks(conn)
-
-    lines = [f"🌙 **저녁 브리핑** {today.month}/{today.day}({WEEKDAYS[today.weekday()]})"]
-    created = tasks.tasks_created_between(conn, start, end)
-    lines += _section("오늘 새 업무", _task_lines(conn, guild_id, created, today))
-    done = tasks.tasks_completed_between(conn, start, end)
-    lines += _section("오늘 완료", _task_lines(conn, guild_id, done, today))
-    in_progress = [x for x in open_tasks if x.status == "IN_PROGRESS"]
-    lines += _section("진행 중", _task_lines(conn, guild_id, in_progress, today))
-    soon_end = (today + timedelta(days=3)).isoformat()
-    soon = [x for x in open_tasks if x.due_date and t <= x.due_date <= soon_end]
-    lines += _section("3일 안에 마감", _task_lines(conn, guild_id, soon, today))
     tomorrow = (today + timedelta(days=1)).isoformat()
-    lines += _section(
-        "내일 일정", _event_lines(conn, guild_id, tasks.list_events(conn, tomorrow, tomorrow))
+    morning = kind == "morning"
+
+    # 마감일 순 정렬이라 지난 것 → 오늘 → 다가오는 것 순서가 된다.
+    open_tasks = tasks.list_tasks(conn)
+    until = (today + timedelta(days=3)).isoformat() if morning else tomorrow
+    urgent = [x for x in open_tasks if x.due_date and x.due_date <= until]
+    today_events = tasks.list_events(conn, t, t)
+    events = tasks.list_events(conn, t if morning else tomorrow, tomorrow)
+
+    start, end = _local_day_bounds(today, tz)
+    if morning:
+        start = last_post_time(conn) or iso(now - timedelta(hours=12))
+        end = iso(now + timedelta(seconds=1))  # 같은 초에 방금 반영한 업무도 센다
+    new = [x for x in tasks.tasks_created_between(conn, start, end) if x.is_open]
+    counts = (
+        f"진행 중 {sum(x.status == 'IN_PROGRESS' for x in open_tasks)}"
+        f" · 새 업무 {len(new)}"
+        f" · 담당자 없음 {sum(not x.assignees for x in open_tasks)}"
+        f" · 검토 대기 {tasks.pending_proposal_count(conn)}"
     )
-    tail, announced = _common_tail(conn, analysis_failed)
-    return _finish(lines + tail, run_key, announced)
+
+    embeds: list[discord.Embed] = []
+
+    def section(title: str, color: int, items: list[str]) -> None:
+        if items:
+            body = render.fit_items(items, max_items=MAX_ITEMS)
+            embeds.append(discord.Embed(title=title, color=color, description=body))
+
+    def task_items(items: list[tasks.Task], label: str | None = None) -> list[str]:
+        return [render.task_item(conn, guild_id, x, today, label=label) for x in items]
+
+    event_items = [render.event_item(conn, guild_id, e, today) for e in events]
+    if morning:
+        section("지금 챙길 일", ui.RED, task_items(urgent))
+        section("일정", ui.BLUE, event_items)
+    else:
+        done = tasks.tasks_completed_between(conn, start, end)
+        section("오늘 끝낸 일", ui.GREEN, task_items(done, "완료"))
+        section("내일까지 할 일", ui.RED, task_items(urgent))
+        section("내일 일정", ui.BLUE, event_items)
+
+    footer_lines = [footer]
+    if not embeds:
+        text = (
+            "급한 업무와 일정이 없어요. 좋은 하루 보내세요!"
+            if morning
+            else "내일까지 급한 업무와 일정이 없어요. 오늘도 고생했어요!"
+        )
+        embeds.append(discord.Embed(color=ui.GREEN, description=text))
+        footer_lines.insert(0, counts)
+    elif morning:
+        embeds.append(discord.Embed(title="진행 상황", color=ui.GRAY, description=counts))
+    else:
+        footer_lines.insert(0, counts)
+
+    notices, announced = _notices(conn, analysis_failed)
+    last = embeds[-1]
+    last.description = "\n".join([last.description or "", *notices])
+    last.set_footer(text="\n".join(footer_lines))
+
+    icon, name = KINDS[kind]
+    content = (
+        f"{icon} **{name} 브리핑** {today.month}/{today.day}({render.WEEKDAYS[today.weekday()]})"
+        f" · 급한 업무 {len(urgent)}건 · 오늘 일정 {len(today_events)}건"
+    )
+    return Briefing(ui.Reply(content, embeds=embeds, rows=buttons()), announced)
 
 
-def find_posted(recent_contents: list[str], run_key: str) -> set[int]:
-    """출력 채널의 최근 봇 메시지 본문에서 이번 브리핑의 이미 게시된 조각 번호를 찾는다."""
-    found: set[int] = set()
-    prefix = f"{MARKER_PREFIX}{run_key} ("
-    for content in recent_contents:
-        last = content.rsplit("\n", 1)[-1]
-        if last.startswith(prefix) and last.endswith(")"):
-            try:
-                found.add(int(last[len(prefix) : -1].split("/")[0]))
-            except ValueError:
-                continue
-    return found
+def failure_message(run_key: str) -> ui.Reply:
+    """오류 내용 없는 일반 안내. 표식이 있어 같은 실행에서 두 번 올리지 않는다."""
+    embed = discord.Embed(color=ui.GRAY, description=GENERIC_FAILURE_TEXT)
+    embed.set_footer(text=marker(run_key))
+    return ui.Reply(embeds=[embed])
+
+
+def is_posted(recent: list[PostedMessage], run_key: str) -> bool:
+    """최근 봇 메시지에 이번 브리핑이 있는지 본다(embed 꼬리말 표식과 예전 본문 표식)."""
+    new, old = marker(run_key), f"{OLD_MARKER_PREFIX}{run_key} ("
+    for m in recent:
+        if any(f.rsplit("\n", 1)[-1] == new for f in m.footers):
+            return True
+        last = m.content.rsplit("\n", 1)[-1]
+        if last.startswith(old) and last.endswith(")"):
+            return True
+    return False

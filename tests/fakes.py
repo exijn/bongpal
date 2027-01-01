@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
+from bongpal import render, ui
+from bongpal.briefing import PostedMessage
 from bongpal.discord_api import DiscordFetchError
 from bongpal.guild import build_resolution
 from bongpal.timeutil import iso, snowflake_from_time
@@ -122,3 +124,41 @@ def resolution(channels: list[dict], excluded: set[str] | None = None, member_ro
 
 def days_ago(now: datetime, days: float) -> datetime:
     return now - timedelta(days=days)
+
+
+def flat(reply) -> str:
+    """응답에서 사람이 보는 글 전부."""
+    parts = [reply.text]
+    for e in reply.embeds:
+        parts += [e.title or "", e.description or "", e.footer.text or ""]
+    return "\n".join(p for p in parts if p)
+
+
+def as_posted(message) -> PostedMessage:
+    """게시한 메시지를 Discord에서 다시 읽었을 때의 모양."""
+    return PostedMessage(message.text, [e.footer.text for e in message.embeds if e.footer.text])
+
+
+def assert_limits(reply) -> None:
+    """Discord 제한: 본문 2000, embed 제목 256/설명 4096/꼬리말 2048, 메시지 합계 6000 등."""
+    assert render.size(reply.text) <= 2000 and len(reply.embeds) <= 10
+    total = 0
+    for e in reply.embeds:
+        sizes = [render.size(x or "") for x in (e.title, e.description, e.footer.text)]
+        assert sizes[0] <= 256 and sizes[1] <= 4096 and sizes[2] <= 2048
+        total += sum(sizes)
+    assert total <= 6000
+    assert len(reply.rows) <= 5
+    ids = []
+    for row in reply.rows:
+        if isinstance(row, ui.Select):
+            assert 1 <= len(row.options) <= 25
+            ids.append(row.custom_id)
+            assert len({o.value for o in row.options}) == len(row.options)
+            for o in row.options:
+                assert 1 <= len(o.label) <= 100 and len(o.description or "") <= 100
+        else:
+            assert 1 <= len(row) <= 5
+            ids += [b.custom_id for b in row]
+            assert all(len(b.label) <= 80 for b in row)
+    assert len(set(ids)) == len(ids) and all(len(i) <= 100 for i in ids)

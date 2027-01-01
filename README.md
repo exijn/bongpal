@@ -11,7 +11,7 @@
    볼 수 있는 채널만 모으고, 제외 목록과 비공개 채널은 모으지 않는다.
 2. AI(Codex CLI, ChatGPT 로그인)가 새 메시지에서 업무와 일정을 **제안**한다. 앱이 검증해서 근거가 명확한
    신규 항목만 바로 등록하고, 나머지(불확실한 신규, 기존 항목의 모든 변경)는 관리자 검토(`/review`)로 보낸다.
-3. 아침/저녁에 DB 내용으로 브리핑을 출력 채널에 올린다.
+3. 아침/저녁에 DB 내용으로 브리핑을 출력 채널에 메시지 하나로 올린다. 버튼 응답은 누른 사람에게만 보인다.
 
 ## 설정 (`.env`, 서버에만)
 
@@ -64,9 +64,10 @@ docker compose exec -u bongpal-ai -e HOME=/home/bongpal-ai bongpal codex login s
 | 명령 | 누가 |
 | --- | --- |
 | `/todo`, `/mytodo`, `/today`, `/task create` | 학생회 |
+| 브리핑 버튼: 내 업무, 전체 업무, 완료 처리, 업무 추가 | 학생회 (완료와 수정은 담당자, 관리자) |
 | `/task edit`, `/task done` | 담당자, 관리자 (담당자가 없으면 관리자만) |
 | `/sync` (지금 수집/분석) | 학생회 |
-| `/review` (승인/반려 버튼), `/status`, `/channel exclude\|include\|list` | 관리자 |
+| `/review` (제안을 하나씩 승인/반려), `/status`, `/preview` (브리핑 미리보기), `/channel exclude\|include\|list` | 관리자 |
 
 ## 백업과 복구
 

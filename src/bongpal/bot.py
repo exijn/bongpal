@@ -17,11 +17,12 @@ import discord
 from discord import app_commands
 
 from bongpal import collector, discord_commands, health
-from bongpal.commands import Reply
+from bongpal.briefing import PostedMessage
 from bongpal.config import Settings
 from bongpal.discord_api import DiscordRest
 from bongpal.guild import ResolutionResult, build_resolution, channel_from_json
 from bongpal.timeutil import utcnow
+from bongpal.ui import Reply
 
 logger = logging.getLogger("bongpal.bot")
 
@@ -174,7 +175,7 @@ class BongpalClient(discord.Client):
     async def on_interaction(self, interaction: discord.Interaction) -> None:
         if not self.is_target_guild(interaction.guild_id):
             return
-        await discord_commands.handle_component(self, interaction)
+        await discord_commands.handle_interaction(self, interaction)
 
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
         if not self.is_target_guild(payload.guild_id):
@@ -232,14 +233,16 @@ class DiscordPort:
             channel = await self.client.fetch_channel(int(channel_id))
         return channel
 
-    async def post(self, channel_id: str, content: str) -> None:
+    async def post(self, channel_id: str, message: Reply) -> None:
         channel = await self._channel(channel_id)
-        await channel.send(
-            content, allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True
-        )
+        await channel.send(**discord_commands.message_kwargs(message))
 
-    async def recent_bot_messages(self, channel_id: str, limit: int) -> list[str]:
+    async def recent_bot_messages(self, channel_id: str, limit: int) -> list[PostedMessage]:
         channel = await self._channel(channel_id)
         assert self.client.user is not None
         me = self.client.user.id
-        return [m.content async for m in channel.history(limit=limit) if m.author.id == me]
+        return [
+            PostedMessage(m.content, [e.footer.text for e in m.embeds if e.footer.text])
+            async for m in channel.history(limit=limit)
+            if m.author.id == me
+        ]

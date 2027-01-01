@@ -1,7 +1,7 @@
 """슬래시 명령 등록과 상호작용 처리(Discord 쪽 얇은 층).
 
-로직은 `bongpal.commands`에 있다. 검토 버튼은 View 콜백 대신 `on_interaction`에서
-custom_id로 처리하므로 봇이 재시작해도 예전 메시지의 버튼이 그대로 동작한다.
+로직은 `bongpal.commands`와 `bongpal.panels`에 있다. 버튼, 선택 메뉴, 입력 창은 View 콜백 대신
+`on_interaction`에서 custom_id로 처리하므로 봇이 재시작해도 예전 메시지의 버튼이 그대로 동작한다.
 """
 
 from __future__ import annotations
@@ -13,10 +13,10 @@ from typing import TYPE_CHECKING
 import discord
 from discord import app_commands
 
-from bongpal import commands
-from bongpal.commands import Reply
+from bongpal import commands, panels, ui
 from bongpal.tasks import Actor, PermissionDenied, TaskError
 from bongpal.timeutil import utcnow
+from bongpal.ui import Reply
 
 if TYPE_CHECKING:
     from bongpal.bot import BongpalClient
@@ -32,6 +32,11 @@ STATUS_CHOICES = [
     app_commands.Choice(name="취소", value="CANCELLED"),
 ]
 
+KIND_CHOICES = [
+    app_commands.Choice(name="아침", value="morning"),
+    app_commands.Choice(name="저녁", value="evening"),
+]
+
 
 def _actor(client: BongpalClient, interaction: discord.Interaction) -> Actor | None:
     roles = getattr(interaction.user, "roles", None) or []
@@ -40,39 +45,99 @@ def _actor(client: BongpalClient, interaction: discord.Interaction) -> Actor | N
     return commands.actor_for(str(interaction.user.id), role_ids, client.resolution, guild_id)
 
 
-def _review_view(reply: Reply) -> discord.ui.View | None:
-    if not reply.review_items:
-        return None
+STYLES = {
+    "primary": discord.ButtonStyle.primary,
+    "secondary": discord.ButtonStyle.secondary,
+    "success": discord.ButtonStyle.success,
+    "danger": discord.ButtonStyle.danger,
+}
+
+
+def build_view(rows: list) -> discord.ui.View:
+    """버튼 줄을 Discord View로 바꾼다.
+
+    처리는 custom_id로 하므로 View를 끝난 상태로 만들어 discord.py가 메모리에 쌓아 두지 않게 한다.
+    """
     view = discord.ui.View(timeout=None)
-    for row, (pid, label) in enumerate(reply.review_items):
-        view.add_item(
-            discord.ui.Button(
-                label=f"승인 {label}",
-                style=discord.ButtonStyle.success,
-                custom_id=commands.review_button_id("approve", pid),
-                row=row,
+    for index, row in enumerate(rows):
+        if isinstance(row, ui.Select):
+            options = [
+                discord.SelectOption(label=o.label, value=o.value, description=o.description)
+                for o in row.options
+            ]
+            view.add_item(
+                discord.ui.Select(
+                    custom_id=row.custom_id,
+                    placeholder=row.placeholder,
+                    options=options,
+                    row=index,
+                )
             )
-        )
-        view.add_item(
-            discord.ui.Button(
-                label=f"반려 {label}",
-                style=discord.ButtonStyle.danger,
-                custom_id=commands.review_button_id("reject", pid),
-                row=row,
+            continue
+        for b in row:
+            view.add_item(
+                discord.ui.Button(
+                    label=b.label,
+                    custom_id=b.custom_id,
+                    style=STYLES[b.style],
+                    disabled=b.disabled,
+                    row=index,
+                )
             )
-        )
+    view.stop()
     return view
 
 
+def build_modal(spec: ui.Modal) -> discord.ui.Modal:
+    modal = discord.ui.Modal(title=spec.title, custom_id=spec.custom_id, timeout=None)
+    for i in spec.inputs:
+        box = discord.ui.TextInput(
+            custom_id=i.custom_id,
+            default=i.value or None,
+            placeholder=i.placeholder or None,
+            required=i.required,
+            max_length=i.max_length,
+        )
+        modal.add_item(discord.ui.Label(text=i.label, component=box))
+    modal.stop()
+    return modal
+
+
+def message_kwargs(reply: Reply) -> dict:
+    """새 메시지로 보낼 때의 인자. 브리핑 게시와 명령 응답이 함께 쓴다."""
+    kwargs: dict = {"allowed_mentions": NO_MENTIONS}
+    if reply.text:
+        kwargs["content"] = reply.text
+    if reply.embeds:
+        kwargs["embeds"] = reply.embeds
+    if reply.rows:
+        kwargs["view"] = build_view(reply.rows)
+    return kwargs
+
+
+def _on_private_message(interaction: discord.Interaction) -> bool:
+    message = interaction.message
+    return message is not None and message.flags.ephemeral
+
+
 async def _send(interaction: discord.Interaction, reply: Reply) -> None:
-    kwargs = {"ephemeral": True, "allowed_mentions": NO_MENTIONS}
-    view = _review_view(reply)
-    if view is not None:
-        kwargs["view"] = view
-    if interaction.response.is_done():
-        await interaction.followup.send(reply.text, **kwargs)
+    if reply.modal is not None:
+        await interaction.response.send_modal(build_modal(reply.modal))
+    elif interaction.response.is_done():
+        await interaction.followup.send(ephemeral=True, **message_kwargs(reply))
+    elif reply.edit and _on_private_message(interaction):
+        await interaction.response.edit_message(
+            content=reply.text or None,
+            embeds=reply.embeds,
+            view=build_view(reply.rows) if reply.rows else None,
+            allowed_mentions=NO_MENTIONS,
+        )
     else:
-        await interaction.response.send_message(reply.text, **kwargs)
+        await interaction.response.send_message(ephemeral=True, **message_kwargs(reply))
+
+
+def _ctx(client: BongpalClient, actor: Actor) -> panels.Ctx:
+    return panels.Ctx(client.conn, client.guild_id or "", actor, utcnow(), client.settings.tz)
 
 
 async def run_command(
@@ -82,6 +147,8 @@ async def run_command(
     handler: Callable[[Actor], Reply | Awaitable[Reply]],
 ) -> None:
     try:
+        if client.resolution is None:
+            raise TaskError("아직 준비 중이에요. 잠시 뒤 다시 해 주세요.")
         actor = _actor(client, interaction)
         commands.check_access(actor, name)
         assert actor is not None
@@ -103,10 +170,9 @@ def _member_tuple(member: discord.Member | discord.User | None) -> tuple[str, st
 
 def register(client: BongpalClient, tree: app_commands.CommandTree) -> None:
     conn = client.conn
-    settings = client.settings
 
-    def gid() -> str:
-        return client.guild_id or ""
+    def ctx(actor: Actor) -> panels.Ctx:
+        return _ctx(client, actor)
 
     @tree.command(name="todo", description="미완료 업무를 봅니다")
     async def todo(interaction: discord.Interaction) -> None:
@@ -114,7 +180,7 @@ def register(client: BongpalClient, tree: app_commands.CommandTree) -> None:
             client,
             interaction,
             "todo",
-            lambda a: commands.todo(conn, gid(), utcnow(), settings.tz),
+            lambda a: panels.task_list(ctx(a), "all"),
         )
 
     @tree.command(name="mytodo", description="내가 맡은 업무를 봅니다")
@@ -123,7 +189,7 @@ def register(client: BongpalClient, tree: app_commands.CommandTree) -> None:
             client,
             interaction,
             "mytodo",
-            lambda a: commands.mytodo(conn, gid(), a, utcnow(), settings.tz),
+            lambda a: panels.task_list(ctx(a), "my"),
         )
 
     @tree.command(name="today", description="오늘 일정과 마감을 봅니다")
@@ -132,7 +198,7 @@ def register(client: BongpalClient, tree: app_commands.CommandTree) -> None:
             client,
             interaction,
             "today",
-            lambda a: commands.today_view(conn, gid(), utcnow(), settings.tz),
+            lambda a: panels.today_view(ctx(a)),
         )
 
     task_group = app_commands.Group(name="task", description="업무 등록/수정/완료")
@@ -213,9 +279,7 @@ def register(client: BongpalClient, tree: app_commands.CommandTree) -> None:
 
     @tree.command(name="review", description="AI 제안을 검토합니다 (관리자)")
     async def review(interaction: discord.Interaction) -> None:
-        await run_command(
-            client, interaction, "review", lambda a: commands.review_list(conn, gid())
-        )
+        await run_command(client, interaction, "review", lambda a: panels.review(ctx(a)))
 
     @tree.command(name="status", description="실행 이력과 오류를 봅니다 (관리자)")
     async def status(interaction: discord.Interaction) -> None:
@@ -223,7 +287,15 @@ def register(client: BongpalClient, tree: app_commands.CommandTree) -> None:
             client,
             interaction,
             "status",
-            lambda a: commands.status_view(conn, client.resolution, utcnow(), settings.tz),
+            lambda a: panels.status(ctx(a), client.resolution),
+        )
+
+    @tree.command(name="preview", description="브리핑을 나에게만 미리 보여 줍니다 (관리자)")
+    @app_commands.describe(kind="아침 또는 저녁")
+    @app_commands.choices(kind=KIND_CHOICES)
+    async def preview(interaction: discord.Interaction, kind: app_commands.Choice[str]) -> None:
+        await run_command(
+            client, interaction, "preview", lambda a: panels.preview(ctx(a), kind.value)
         )
 
     channel_group = app_commands.Group(name="channel", description="수집 제외 채널 관리 (관리자)")
@@ -262,19 +334,35 @@ def register(client: BongpalClient, tree: app_commands.CommandTree) -> None:
     tree.add_command(channel_group)
 
 
-async def handle_component(client: BongpalClient, interaction: discord.Interaction) -> bool:
-    """검토 버튼이면 처리하고 True."""
-    if interaction.type != discord.InteractionType.component:
+def submitted_fields(components: list) -> dict[str, str]:
+    """입력 창에서 낸 값. 줄(Action Row)이나 라벨(Label) 안에 들어 있는 입력을 모두 찾는다."""
+    out: dict[str, str] = {}
+    for c in components:
+        if "custom_id" in c and "value" in c:
+            out[c["custom_id"]] = c["value"] or ""
+        inner = c.get("components") or ([c["component"]] if c.get("component") else [])
+        out.update(submitted_fields(inner))
+    return out
+
+
+async def handle_interaction(client: BongpalClient, interaction: discord.Interaction) -> bool:
+    """버튼, 선택 메뉴, 입력 창이면 처리하고 True. 누를 때마다 권한을 확인한다."""
+    if interaction.type not in (
+        discord.InteractionType.component,
+        discord.InteractionType.modal_submit,
+    ):
         return False
-    custom_id = (interaction.data or {}).get("custom_id", "")
-    parsed = commands.parse_review_button(custom_id)
-    if parsed is None:
+    data = interaction.data or {}
+    custom_id = data.get("custom_id", "")
+    if not custom_id.startswith(panels.PREFIX + ":"):
         return False
-    action, pid = parsed
-    await run_command(
-        client,
-        interaction,
-        "review",
-        lambda a: commands.review_decide(client.conn, a, utcnow(), action, pid),
-    )
+
+    def handler(actor: Actor) -> Reply:
+        values = list(data.get("values") or [])
+        fields = submitted_fields(data.get("components") or [])
+        reply = panels.handle(_ctx(client, actor), custom_id, values, fields)
+        return reply or Reply("더는 쓰지 않는 버튼이에요. 명령어로 다시 열어 주세요.")
+
+    # 관리자 전용인 검토는 panels가 다시 확인한다.
+    await run_command(client, interaction, "button", handler)
     return True
