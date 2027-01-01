@@ -13,8 +13,8 @@ from typing import TYPE_CHECKING
 import discord
 from discord import app_commands
 
-from bongpal import commands, panels, ui
-from bongpal.tasks import Actor, PermissionDenied, TaskError
+from bongpal import commands, panels, people, ui
+from bongpal.items import Actor, ItemError, PermissionDenied
 from bongpal.timeutil import utcnow
 from bongpal.ui import Reply
 
@@ -24,17 +24,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger("bongpal.commands")
 NO_MENTIONS = discord.AllowedMentions.none()
 
-STATUS_CHOICES = [
-    app_commands.Choice(name="대기", value="PENDING"),
-    app_commands.Choice(name="진행 중", value="IN_PROGRESS"),
-    app_commands.Choice(name="막힘", value="BLOCKED"),
-    app_commands.Choice(name="완료", value="COMPLETED"),
-    app_commands.Choice(name="취소", value="CANCELLED"),
-]
-
 KIND_CHOICES = [
-    app_commands.Choice(name="아침", value="morning"),
-    app_commands.Choice(name="저녁", value="evening"),
+    app_commands.Choice(name="목록", value="index"),
+    app_commands.Choice(name="카드", value="cards"),
+    app_commands.Choice(name="내일 아침 알림", value="reminder"),
 ]
 
 
@@ -60,9 +53,28 @@ def build_view(rows: list) -> discord.ui.View:
     """
     view = discord.ui.View(timeout=None)
     for index, row in enumerate(rows):
+        if isinstance(row, ui.UserSelect):
+            view.add_item(
+                discord.ui.UserSelect(
+                    custom_id=row.custom_id,
+                    placeholder=row.placeholder,
+                    min_values=0,
+                    max_values=row.max_values,
+                    default_values=[
+                        discord.SelectDefaultValue(
+                            id=int(uid), type=discord.SelectDefaultValueType.user
+                        )
+                        for uid in row.user_ids
+                    ],
+                    row=index,
+                )
+            )
+            continue
         if isinstance(row, ui.Select):
             options = [
-                discord.SelectOption(label=o.label, value=o.value, description=o.description)
+                discord.SelectOption(
+                    label=o.label, value=o.value, description=o.description, default=o.default
+                )
                 for o in row.options
             ]
             view.add_item(
@@ -78,8 +90,9 @@ def build_view(rows: list) -> discord.ui.View:
             view.add_item(
                 discord.ui.Button(
                     label=b.label,
-                    custom_id=b.custom_id,
-                    style=STYLES[b.style],
+                    custom_id=None if b.url else b.custom_id,
+                    url=b.url,
+                    style=discord.ButtonStyle.link if b.url else STYLES[b.style],
                     disabled=b.disabled,
                     row=index,
                 )
@@ -104,7 +117,7 @@ def build_modal(spec: ui.Modal) -> discord.ui.Modal:
 
 
 def message_kwargs(reply: Reply) -> dict:
-    """새 메시지로 보낼 때의 인자. 브리핑 게시와 명령 응답이 함께 쓴다."""
+    """새 메시지로 보낼 때의 인자. 카드와 명령 응답이 함께 쓴다."""
     kwargs: dict = {"allowed_mentions": NO_MENTIONS}
     if reply.text:
         kwargs["content"] = reply.text
@@ -123,6 +136,8 @@ def _on_private_message(interaction: discord.Interaction) -> bool:
 async def _send(interaction: discord.Interaction, reply: Reply) -> None:
     if reply.modal is not None:
         await interaction.response.send_modal(build_modal(reply.modal))
+    elif reply.quiet:
+        await interaction.response.defer()
     elif interaction.response.is_done():
         await interaction.followup.send(ephemeral=True, **message_kwargs(reply))
     elif reply.edit and _on_private_message(interaction):
@@ -136,8 +151,36 @@ async def _send(interaction: discord.Interaction, reply: Reply) -> None:
         await interaction.response.send_message(ephemeral=True, **message_kwargs(reply))
 
 
-def _ctx(client: BongpalClient, actor: Actor) -> panels.Ctx:
-    return panels.Ctx(client.conn, client.guild_id or "", actor, utcnow(), client.settings.tz)
+def _selected_people(client: BongpalClient, data: dict) -> dict[str, tuple[str, bool]]:
+    """담당자 메뉴에서 고른 사람의 닉네임과 학생회 여부. 봇은 학생회가 아닌 것으로 본다."""
+    resolved = data.get("resolved") or {}
+    found = {}
+    for uid, member in (resolved.get("members") or {}).items():
+        user = (resolved.get("users") or {}).get(uid) or {}
+        name = member.get("nick") or user.get("global_name") or user.get("username") or ""
+        roles = {str(r) for r in member.get("roles") or []}
+        council = not user.get("bot") and people.is_council(roles, client.resolution)
+        if council:
+            people.upsert_member(client.conn, uid, name, sorted(roles), utcnow())
+        found[uid] = (name, council)
+    return found
+
+
+def _ctx(client: BongpalClient, actor: Actor, chosen: dict | None = None) -> panels.Ctx:
+    return panels.Ctx(
+        client.conn,
+        client.guild_id or "",
+        client.resolution.output_channel_id or "",
+        actor,
+        utcnow(),
+        client.settings.tz,
+        people=chosen or {},
+    )
+
+
+def _refresh_cards(client: BongpalClient, touched: set[int]) -> None:
+    if touched and client.card_handler is not None:
+        client.card_handler(touched)
 
 
 async def run_command(
@@ -148,24 +191,22 @@ async def run_command(
 ) -> None:
     try:
         if client.resolution is None:
-            raise TaskError("아직 준비 중이에요. 잠시 뒤 다시 해 주세요.")
+            raise ItemError("아직 준비 중이에요. 잠시 뒤 다시 해 주세요.")
         actor = _actor(client, interaction)
         commands.check_access(actor, name)
         assert actor is not None
+        # 변경 기록에 이름이 나오도록 누른 사람의 닉네임과 역할을 맞춰 둔다.
+        user = interaction.user
+        role_ids = [str(r.id) for r in user.roles]
+        people.upsert_member(client.conn, actor.id, user.display_name, role_ids, utcnow())
         result = handler(actor)
         reply = await result if isinstance(result, Awaitable) else result
-    except (PermissionDenied, TaskError) as exc:
+    except (PermissionDenied, ItemError) as exc:
         reply = Reply(str(exc))
     except Exception:
         logger.exception("명령 처리 실패: %s", name)
         reply = Reply("처리하는 중에 문제가 생겼어요. 잠시 뒤 다시 해 주세요.")
     await _send(interaction, reply)
-
-
-def _member_tuple(member: discord.Member | discord.User | None) -> tuple[str, str] | None:
-    if member is None:
-        return None
-    return str(member.id), member.display_name
 
 
 def register(client: BongpalClient, tree: app_commands.CommandTree) -> None:
@@ -174,98 +215,17 @@ def register(client: BongpalClient, tree: app_commands.CommandTree) -> None:
     def ctx(actor: Actor) -> panels.Ctx:
         return _ctx(client, actor)
 
-    @tree.command(name="todo", description="미완료 업무를 봅니다")
-    async def todo(interaction: discord.Interaction) -> None:
-        await run_command(
-            client,
-            interaction,
-            "todo",
-            lambda a: panels.task_list(ctx(a), "all"),
-        )
+    @tree.command(name="list", description="남은 일정을 모두 봅니다")
+    async def list_all(interaction: discord.Interaction) -> None:
+        await run_command(client, interaction, "list", lambda a: panels.item_list(ctx(a), "all"))
 
-    @tree.command(name="mytodo", description="내가 맡은 업무를 봅니다")
-    async def mytodo(interaction: discord.Interaction) -> None:
-        await run_command(
-            client,
-            interaction,
-            "mytodo",
-            lambda a: panels.task_list(ctx(a), "my"),
-        )
+    @tree.command(name="my", description="내가 맡은 일정을 봅니다")
+    async def my(interaction: discord.Interaction) -> None:
+        await run_command(client, interaction, "my", lambda a: panels.item_list(ctx(a), "my"))
 
-    @tree.command(name="today", description="오늘 일정과 마감을 봅니다")
-    async def today(interaction: discord.Interaction) -> None:
-        await run_command(
-            client,
-            interaction,
-            "today",
-            lambda a: panels.today_view(ctx(a)),
-        )
-
-    task_group = app_commands.Group(name="task", description="업무 등록/수정/완료")
-
-    @task_group.command(name="create", description="업무를 등록합니다")
-    @app_commands.describe(title="업무 제목", due="마감일 YYYY-MM-DD", assignee="담당자")
-    async def task_create(
-        interaction: discord.Interaction,
-        title: str,
-        due: str | None = None,
-        assignee: discord.Member | None = None,
-    ) -> None:
-        await run_command(
-            client,
-            interaction,
-            "task",
-            lambda a: commands.task_create(
-                conn, a, utcnow(), title=title, due_date=due, assignee=_member_tuple(assignee)
-            ),
-        )
-
-    @task_group.command(name="edit", description="업무를 고칩니다 (담당자/관리자)")
-    @app_commands.describe(
-        task_id="업무 번호",
-        title="새 제목",
-        due="새 마감일 YYYY-MM-DD",
-        clear_due="마감일 지우기",
-        status="상태",
-        assignee="새 담당자",
-        clear_assignee="담당자 지우기",
-    )
-    @app_commands.choices(status=STATUS_CHOICES)
-    async def task_edit(
-        interaction: discord.Interaction,
-        task_id: int,
-        title: str | None = None,
-        due: str | None = None,
-        clear_due: bool = False,
-        status: app_commands.Choice[str] | None = None,
-        assignee: discord.Member | None = None,
-        clear_assignee: bool = False,
-    ) -> None:
-        await run_command(
-            client,
-            interaction,
-            "task",
-            lambda a: commands.task_edit(
-                conn,
-                a,
-                utcnow(),
-                task_id,
-                title=title,
-                due_date=due,
-                clear_due=clear_due,
-                status=status.value if status else None,
-                assignee=_member_tuple(assignee),
-                clear_assignee=clear_assignee,
-            ),
-        )
-
-    @task_group.command(name="done", description="업무를 완료합니다 (담당자/관리자)")
-    async def task_done(interaction: discord.Interaction, task_id: int) -> None:
-        await run_command(
-            client, interaction, "task", lambda a: commands.task_done(conn, a, utcnow(), task_id)
-        )
-
-    tree.add_command(task_group)
+    @tree.command(name="log", description="최근 변경을 보고 빠진 일정을 되살립니다 (관리자)")
+    async def log(interaction: discord.Interaction) -> None:
+        await run_command(client, interaction, "log", lambda a: panels.log(ctx(a)))
 
     @tree.command(name="sync", description="지금 수집과 분석을 실행합니다")
     async def sync(interaction: discord.Interaction) -> None:
@@ -290,8 +250,8 @@ def register(client: BongpalClient, tree: app_commands.CommandTree) -> None:
             lambda a: panels.status(ctx(a), client.resolution),
         )
 
-    @tree.command(name="preview", description="브리핑을 나에게만 미리 보여 줍니다 (관리자)")
-    @app_commands.describe(kind="아침 또는 저녁")
+    @tree.command(name="preview", description="채널에 올라갈 모양을 나에게만 보여 줍니다 (관리자)")
+    @app_commands.describe(kind="볼 것")
     @app_commands.choices(kind=KIND_CHOICES)
     async def preview(interaction: discord.Interaction, kind: app_commands.Choice[str]) -> None:
         await run_command(
@@ -333,6 +293,63 @@ def register(client: BongpalClient, tree: app_commands.CommandTree) -> None:
 
     tree.add_command(channel_group)
 
+    department_group = app_commands.Group(name="department", description="부서 관리 (관리자)")
+
+    async def department(interaction: discord.Interaction, change) -> None:
+        def handler(actor: Actor) -> Reply:
+            reply, touched = change(actor)
+            _refresh_cards(client, touched)
+            return reply
+
+        await run_command(client, interaction, "department", handler)
+
+    @department_group.command(name="list", description="부서와 연결된 채널을 봅니다")
+    async def department_list(interaction: discord.Interaction) -> None:
+        await run_command(
+            client,
+            interaction,
+            "department",
+            lambda a: commands.department_list(conn, a, client.resolution),
+        )
+
+    @department_group.command(name="add", description="역할을 부서로 등록합니다")
+    async def department_add(interaction: discord.Interaction, role: discord.Role) -> None:
+        await department(
+            interaction,
+            lambda a: commands.department_role(
+                conn, a, utcnow(), client.resolution, str(role.id), True
+            ),
+        )
+
+    @department_group.command(name="remove", description="역할을 부서 목록에서 뺍니다")
+    async def department_remove(interaction: discord.Interaction, role: discord.Role) -> None:
+        await department(
+            interaction,
+            lambda a: commands.department_role(
+                conn, a, utcnow(), client.resolution, str(role.id), False
+            ),
+        )
+
+    @department_group.command(name="channel", description="채널의 부서를 정합니다")
+    @app_commands.describe(role="비우면 부서 없는 채널로 둡니다")
+    async def department_channel(
+        interaction: discord.Interaction,
+        channel: discord.TextChannel | discord.ForumChannel,
+        role: discord.Role | None = None,
+    ) -> None:
+        await department(
+            interaction,
+            lambda a: commands.department_channel(
+                conn,
+                a,
+                utcnow(),
+                (str(channel.id), channel.name),
+                str(role.id) if role else None,
+            ),
+        )
+
+    tree.add_command(department_group)
+
 
 def submitted_fields(components: list) -> dict[str, str]:
     """입력 창에서 낸 값. 줄(Action Row)이나 라벨(Label) 안에 들어 있는 입력을 모두 찾는다."""
@@ -357,12 +374,20 @@ async def handle_interaction(client: BongpalClient, interaction: discord.Interac
     if not custom_id.startswith(panels.PREFIX + ":"):
         return False
 
+    touched: set[int] = set()
+
     def handler(actor: Actor) -> Reply:
+        ctx = _ctx(client, actor, _selected_people(client, data))
+        ctx.touched = touched
         values = list(data.get("values") or [])
         fields = submitted_fields(data.get("components") or [])
-        reply = panels.handle(_ctx(client, actor), custom_id, values, fields)
+        reply = panels.handle(ctx, custom_id, values, fields)
         return reply or Reply("더는 쓰지 않는 버튼이에요. 명령어로 다시 열어 주세요.")
 
-    # 관리자 전용인 검토는 panels가 다시 확인한다.
-    await run_command(client, interaction, "button", handler)
+    # 관리자 전용인 것은 panels가 다시 확인한다.
+    try:
+        await run_command(client, interaction, "button", handler)
+    finally:
+        # 응답이 늦거나 실패해도 DB는 이미 바뀌었으므로 카드는 고친다.
+        _refresh_cards(client, touched)
     return True

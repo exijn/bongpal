@@ -1,10 +1,11 @@
 """정기 실행 일정(APScheduler)과 재시도.
 
-- 아침/저녁 브리핑 시각에 `Pipeline.run_scheduled`를 부른다(TZ 기준).
+- 아침/저녁 분석 시각에 `Pipeline.run_scheduled`를 부른다(TZ 기준). 알림은 아침에만 있다.
+- 자정이 지나면 D-day가 바뀌므로 카드와 목록을 다시 맞춘다.
 - 실행이 끝나지 않았으면 10분 뒤 같은 run_key로 다시 돈다. 이미 OK인 단계는 건너뛴다. 세 번 시도해도
-  실패하면 출력 채널에 오류 내용 없는 일반 안내만 올린다.
-- 시작할 때 RUNNING으로 남은 기록을 정리하고, 오늘 브리핑 시각이 지났는데(3시간 이내) 끝나지 않은
-  실행이 있으면 이어서 돈다(배포로 재시작된 경우).
+  실패하면 로그와 `/status`에만 남긴다.
+- 시작할 때 RUNNING으로 남은 기록을 정리하고 카드를 맞춘다. 오늘 분석 시각이 지났는데(3시간 이내)
+  끝나지 않은 실행이 있으면 이어서 돈다(배포로 재시작된 경우).
 """
 
 from __future__ import annotations
@@ -55,11 +56,20 @@ class Scheduler:
                 self.run,
                 CronTrigger(hour=at.hour, minute=at.minute, timezone=self.tz),
                 args=[kind],
-                id=f"briefing-{kind}",
+                id=f"run-{kind}",
                 coalesce=True,
                 misfire_grace_time=1800,
                 max_instances=1,
             )
+        self._aps.add_job(
+            self.run,
+            CronTrigger(hour=0, minute=1, timezone=self.tz),
+            args=["daily"],
+            id="daily",
+            coalesce=True,
+            misfire_grace_time=1800,
+            max_instances=1,
+        )
         self._aps.start()
         logger.info("스케줄러 시작: 아침 %s, 저녁 %s", self.times["morning"], self.times["evening"])
 
@@ -78,7 +88,10 @@ class Scheduler:
         )
 
     async def run(self, kind: str, run_key: str | None = None) -> None:
-        outcome = await self.pipeline.run_scheduled(kind, run_key)
+        if kind in self.times:
+            outcome = await self.pipeline.run_scheduled(kind, run_key)
+        else:  # start, daily
+            outcome = await self.pipeline.refresh(kind, run_key)
         if outcome.done:
             return
         attempts = self.pipeline.attempts(outcome.run_key)
@@ -92,8 +105,7 @@ class Scheduler:
             )
             self._schedule_retry(kind, outcome.run_key, when)
         else:
-            logger.error("실행 %s 재시도 한도 초과, 일반 안내를 올립니다", outcome.run_key)
-            await self.pipeline.post_failure_notice(outcome.run_key)
+            logger.error("실행 %s 재시도 한도 초과", outcome.run_key)
 
     def due_catch_up(self, now: datetime) -> list[str]:
         """시각이 지났는데(창 이내) 오늘 끝나지 않은(또는 시작도 안 한) 정기 실행 종류."""
@@ -115,6 +127,9 @@ class Scheduler:
         cleaned = recover_interrupted(self.pipeline.conn, self.pipeline.now())
         if cleaned:
             logger.warning("중단된 실행 기록 %d건을 정리했습니다", cleaned)
-        for kind in self.due_catch_up(self.pipeline.now()):
+        missed = self.due_catch_up(self.pipeline.now())
+        for kind in missed:
             logger.info("놓친 %s 실행을 이어서 합니다", kind)
             await self.run(kind)
+        if not missed:
+            await self.run("start")

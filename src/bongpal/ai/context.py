@@ -1,8 +1,8 @@
 """분석 컨텍스트와 프롬프트 구성.
 
 대기 중인 메시지(일반 채널 + 스레드/포럼 포스트)를 오래된 순으로 묶음으로 나눈다.
-묶음마다 미완료 업무, 가까운 일정, 구성원(메시지 작성자와 멘션, 미완료 업무 담당자),
-현재 시각을 붙여 프롬프트 하나를 만든다. 프롬프트 전체 길이는 `max_chars`를 넘지 않는다.
+묶음마다 열린 일정, 사람이 "일정 아님"으로 뺀 것, 구성원 이름, 현재 시각을 붙여 프롬프트 하나를
+만든다. 프롬프트 전체 길이는 `max_chars`를 넘지 않는다.
 
 메시지 본문은 지시문과 섞이지 않게 JSON으로 인코딩해 `<discord_messages>` 블록 안에만
 넣는다. `<`, `>`, `&`는 유니코드 이스케이프로 바꿔 본문이 블록을 닫거나 새 태그를 열 수
@@ -14,22 +14,22 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from bongpal import collector, tasks
+from bongpal import collector, items, people
 from bongpal.ai.apply import BatchContext
 from bongpal.timeutil import parse_iso
 
-PROMPT_VERSION = "analyze_v2"
+PROMPT_VERSION = "analyze_v3"
+FILL_VERSION = "fill_v1"
 PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
 
 DEFAULT_MAX_CHARS = 60_000
 MAX_MESSAGE_CHARS = 1_500
-MAX_CONTEXT_TASKS = 80
-MAX_CONTEXT_EVENTS = 40
-EVENT_WINDOW_DAYS = 30
+MAX_CONTEXT_ITEMS = 120
+MAX_NOT_ITEMS = 50
 WEEKDAYS = "월화수목금토일"
 
 
@@ -46,14 +46,17 @@ def load_template(version: str = PROMPT_VERSION) -> str:
 
 def _safe_json(value) -> str:
     text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    return text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    text = text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    return text.replace("{{", "{\\u007b")  # 글 안의 "{{MESSAGES}}"가 자리 표시로 읽히지 않게
 
 
 def _channel_names(conn: sqlite3.Connection) -> dict[str, str]:
     return {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM sources")}
 
 
-def _message_entry(row: sqlite3.Row, names: dict[str, str], tz: ZoneInfo) -> dict:
+def _message_entry(
+    row: sqlite3.Row, names: dict[str, str], members: dict[str, str], tz: ZoneInfo
+) -> dict:
     content = row["content"] or ""
     if len(content) > MAX_MESSAGE_CHARS:
         content = content[:MAX_MESSAGE_CHARS] + "…(생략)"
@@ -63,8 +66,7 @@ def _message_entry(row: sqlite3.Row, names: dict[str, str], tz: ZoneInfo) -> dic
         "id": row["id"],
         "channel": names.get(row["top_channel_id"], ""),
         "thread": names.get(row["source_id"], "") if is_thread else None,
-        "author_id": row["author_id"],
-        "author": row["author_name"],
+        "author": people.real_name(members.get(row["author_id"]) or row["author_name"]),
         # 상대 날짜("내일")를 이 메시지 기준으로 바꾸도록 요일까지 준다.
         "time": f"{sent.strftime('%Y-%m-%d')} ({WEEKDAYS[sent.weekday()]}) {sent:%H:%M}",
         "reply_to": row["reply_to_id"],
@@ -72,18 +74,15 @@ def _message_entry(row: sqlite3.Row, names: dict[str, str], tz: ZoneInfo) -> dic
     }
 
 
-def _task_entry(t: tasks.Task) -> dict:
+def _item_entry(i: items.Item) -> dict:
     return {
-        "id": t.id,
-        "title": t.title,
-        "status": t.status,
-        "due_date": t.due_date,
-        "assignees": [{"id": uid, "name": name} for uid, name in t.assignees],
+        "id": i.id,
+        "title": i.title,
+        "status": i.status,
+        "date": i.date,
+        "time": i.time,
+        "assignees": [people.real_name(name) for _, name in i.assignees],
     }
-
-
-def _event_entry(e: tasks.Event) -> dict:
-    return {"id": e.id, "title": e.title, "date": e.start_date, "time": e.start_time}
 
 
 def _now_text(now: datetime, tz: ZoneInfo) -> str:
@@ -91,14 +90,14 @@ def _now_text(now: datetime, tz: ZoneInfo) -> str:
     return f"{local.strftime('%Y-%m-%d %H:%M')} ({WEEKDAYS[local.weekday()]}요일, {tz.key})"
 
 
-def _render(template: str, now_text: str, members: dict, task_list, event_list, messages) -> str:
-    return (
-        template.replace("{{NOW}}", now_text)
-        .replace("{{MEMBERS}}", _safe_json(members))
-        .replace("{{TASKS}}", _safe_json(task_list))
-        .replace("{{EVENTS}}", _safe_json(event_list))
-        .replace("{{MESSAGES}}", "\n".join(_safe_json(m) for m in messages))
-    )
+def _render(template: str, parts: dict[str, str]) -> str:
+    for key, value in parts.items():
+        template = template.replace("{{" + key + "}}", value)
+    return template
+
+
+def _member_names(members: dict[str, str]) -> str:
+    return _safe_json(sorted({people.real_name(name) for name in members.values()}))
 
 
 def build_batches(
@@ -116,46 +115,83 @@ def build_batches(
     today = now.astimezone(tz).date()
     names = _channel_names(conn)
 
-    open_tasks = tasks.list_tasks(conn)[:MAX_CONTEXT_TASKS]
-    events = tasks.list_events(
-        conn, today.isoformat(), (today + timedelta(days=EVENT_WINDOW_DAYS)).isoformat()
-    )[:MAX_CONTEXT_EVENTS]
-    task_list = [_task_entry(t) for t in open_tasks]
-    event_list = [_event_entry(e) for e in events]
-    task_members = {uid: name for t in open_tasks for uid, name in t.assignees}
-    now_text = _now_text(now, tz)
+    members = people.members(conn)
+    not_items = items.list_items(conn, items.STATUSES, hidden=items.NOT_ITEM)
+    not_items.sort(key=lambda i: i.id, reverse=True)
+    base = _render(
+        template,
+        {
+            "NOW": _now_text(now, tz),
+            "MEMBERS": _member_names(members),
+            "ITEMS": _safe_json(
+                [_item_entry(i) for i in items.list_items(conn)[:MAX_CONTEXT_ITEMS]]
+            ),
+            "NOT_ITEMS": _safe_json([i.title for i in not_items[:MAX_NOT_ITEMS]]),
+        },
+    )
+    room = max_chars - len(base) + len("{{MESSAGES}}")
 
-    pending = collector.pending_messages(conn)
     batches: list[Batch] = []
-    i = 0
-    while i < len(pending) and (max_batches is None or len(batches) < max_batches):
-        messages: list[dict] = []
-        members = dict(task_members)
-        prompt = ""
-        while i < len(pending):
-            row = pending[i]
-            entry = _message_entry(row, names, tz)
-            trial_members = dict(members)
-            trial_members[row["author_id"]] = row["author_name"]
-            for m in json.loads(row["mentions"]):
-                trial_members[m["id"]] = m["name"]
-            trial = _render(
-                template, now_text, trial_members, task_list, event_list, [*messages, entry]
-            )
-            if len(trial) > max_chars:
-                if not messages:
-                    raise ValueError("메시지 하나도 넣을 수 없을 만큼 max_chars가 작습니다")
-                break
-            messages.append(entry)
-            members = trial_members
-            prompt = trial
-            i += 1
-        ids = [m["id"] for m in messages]
-        batches.append(
-            Batch(
-                prompt=prompt,
-                message_ids=ids,
-                context=BatchContext(message_ids=set(ids), members=members, today=today),
-            )
-        )
+    lines: list[str] = []
+    ids: list[str] = []
+    used = 0
+
+    def flush() -> None:
+        prompt = _render(base, {"MESSAGES": "\n".join(lines)})
+        batches.append(Batch(prompt, list(ids), BatchContext(set(ids), today)))
+
+    for row in collector.pending_messages(conn):
+        line = _safe_json(_message_entry(row, names, members, tz))
+        if len(line) > room:
+            raise ValueError("메시지 하나도 넣을 수 없을 만큼 max_chars가 작습니다")
+        if lines and used + 1 + len(line) > room:
+            flush()
+            lines, ids, used = [], [], 0
+            if max_batches is not None and len(batches) >= max_batches:
+                return batches
+        used += len(line) + (1 if lines else 0)
+        lines.append(line)
+        ids.append(row["id"])
+    if lines and (max_batches is None or len(batches) < max_batches):
+        flush()
     return batches
+
+
+def build_fill_prompt(
+    conn: sqlite3.Connection,
+    item_ids: list[int],
+    tz_name: str,
+    *,
+    max_chars: int = DEFAULT_MAX_CHARS,
+) -> tuple[str, list[int]] | None:
+    """담당자가 비어 있는 일정과 그 원본 메시지. 한 번에 못 넣은 일정은 다음 호출로 넘긴다."""
+    tz = ZoneInfo(tz_name)
+    names, members = _channel_names(conn), people.members(conn)
+    base = _render(load_template(FILL_VERSION), {"MEMBERS": _member_names(members)})
+    used, lines, included = len(base), [], []
+    for item_id in item_ids:
+        item = items.get(conn, item_id)
+        if item is None or not item.is_open or item.assignees:
+            continue
+        marks = ",".join("?" * len(item.source_message_ids)) or "''"
+        rows = conn.execute(
+            f"SELECT * FROM messages WHERE id IN ({marks}) AND content IS NOT NULL"
+            " ORDER BY CAST(id AS INTEGER)",
+            item.source_message_ids,
+        ).fetchall()
+        if not rows:
+            continue
+        entry = {
+            "item_id": item.id,
+            "title": item.title,
+            "messages": [_message_entry(r, names, members, tz) for r in rows],
+        }
+        line = _safe_json(entry)
+        if included and used + len(line) + 1 > max_chars:
+            break
+        used += len(line) + 1
+        lines.append(line)
+        included.append(item.id)
+    if not included:
+        return None
+    return _render(base, {"MESSAGES": "\n".join(lines)}), included

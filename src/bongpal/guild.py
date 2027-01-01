@@ -42,6 +42,7 @@ class RoleInfo:
     id: str
     name: str
     permissions: int = 0
+    managed: bool = False  # 봇이나 연동 서비스가 만든 역할
 
 
 @dataclass(frozen=True)
@@ -75,6 +76,7 @@ class ResolutionResult:
     skipped: list[tuple[str, str]]  # (channel_id, 사유)
     problems: list[str]  # 이름 해석 실패(한글, 이름만 - ID/토큰 없음)
     channels: list[ChannelInfo] = field(default_factory=list)
+    roles: list[RoleInfo] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -315,7 +317,12 @@ def compute_collection_plan(
 
 
 def role_from_json(raw: dict) -> RoleInfo:
-    return RoleInfo(id=str(raw["id"]), name=raw["name"], permissions=int(raw.get("permissions", 0)))
+    return RoleInfo(
+        id=str(raw["id"]),
+        name=raw["name"],
+        permissions=int(raw.get("permissions", 0)),
+        managed=bool(raw.get("managed", False)),
+    )
 
 
 def overwrite_from_json(raw: dict) -> Overwrite:
@@ -396,4 +403,5 @@ def build_resolution(
         skipped=skipped_pairs,
         problems=problems,
         channels=channels,
+        roles=roles,
     )

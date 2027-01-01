@@ -206,7 +206,7 @@ Discord에서 `/sync`를 한 번 실행하고 `/status`에서 analyze 단계가 
 ## 10. 실제 동작 확인
 
 `docs/CHECKLIST.md`를 위에서부터 체크한다. 특히 비공개 채널이 수집 대상에 없는지(`/channel list`의 자동 제외),
-첫 아침/저녁 브리핑, `/review` 버튼, `/channel exclude`를 확인한다.
+첫 카드와 목록, 아침 알림, `/review` 버튼, `/channel exclude`를 확인한다.
 
 ## 롤백과 비상 조치
 

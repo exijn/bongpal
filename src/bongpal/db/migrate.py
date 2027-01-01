@@ -45,8 +45,13 @@ def run_migrations(conn: sqlite3.Connection, migrations_dir: Path = MIGRATIONS_D
         if path.name in already_applied:
             continue
         sql = path.read_text(encoding="utf-8")
-        conn.executescript(sql)
-        conn.execute("INSERT INTO schema_migrations (filename) VALUES (?)", (path.name,))
+        # 파일 하나와 적용 기록을 한 트랜잭션으로 묶는다. 중간에 죽어도 반만 적용되지 않는다.
+        try:
+            conn.executescript("BEGIN IMMEDIATE;\n" + sql)
+            conn.execute("INSERT INTO schema_migrations (filename) VALUES (?)", (path.name,))
+        except BaseException:
+            conn.rollback()
+            raise
         conn.commit()
         newly_applied.append(path.name)
     return newly_applied

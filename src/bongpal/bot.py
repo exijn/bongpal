@@ -17,7 +17,7 @@ import discord
 from discord import app_commands
 
 from bongpal import collector, discord_commands, health
-from bongpal.briefing import PostedMessage
+from bongpal.cards import Posted
 from bongpal.config import Settings
 from bongpal.discord_api import DiscordRest
 from bongpal.guild import ResolutionResult, build_resolution, channel_from_json
@@ -27,10 +27,10 @@ from bongpal.ui import Reply
 logger = logging.getLogger("bongpal.bot")
 
 
-def build_intents() -> discord.Intents:
+def build_intents(members: bool = True) -> discord.Intents:
     intents = discord.Intents.default()
     intents.message_content = True
-    intents.members = False
+    intents.members = members
     intents.presences = False
     return intents
 
@@ -61,8 +61,16 @@ async def resolve(
 
 
 class BongpalClient(discord.Client):
-    def __init__(self, settings: Settings, conn: sqlite3.Connection) -> None:
-        super().__init__(intents=build_intents(), allowed_mentions=discord.AllowedMentions.none())
+    def __init__(
+        self, settings: Settings, conn: sqlite3.Connection, members_intent: bool = True
+    ) -> None:
+        super().__init__(
+            intents=build_intents(members_intent),
+            allowed_mentions=discord.AllowedMentions.none(),
+            # 구성원은 실행할 때마다 REST로 읽어 필요한 것만 DB에 둔다. 메모리에 쌓지 않는다.
+            chunk_guilds_at_startup=False,
+            member_cache_flags=discord.MemberCacheFlags.none(),
+        )
         self.settings = settings
         self.conn = conn
         self.guild_id: str | None = None
@@ -73,6 +81,8 @@ class BongpalClient(discord.Client):
         self._commands_synced = False
         # /sync가 부르는 함수. 스케줄러(T10)가 연결한다.
         self.sync_handler: Callable[[], Awaitable[Reply]] | None = None
+        # 누른 일정의 카드를 고치는 함수. main이 Board에 연결한다.
+        self.card_handler: Callable[[set[int]], asyncio.Task | None] | None = None
         # Discord 연결 후 한 번 부르는 함수(스케줄러 시작 등).
         self.on_first_ready: Callable[[], Awaitable[None]] | None = None
         # 종료할 때 부르는 함수(스케줄러 정지).
@@ -233,16 +243,45 @@ class DiscordPort:
             channel = await self.client.fetch_channel(int(channel_id))
         return channel
 
-    async def post(self, channel_id: str, message: Reply) -> None:
+    async def send(self, channel_id: str, message: Reply) -> str:
         channel = await self._channel(channel_id)
-        await channel.send(**discord_commands.message_kwargs(message))
+        sent = await channel.send(**discord_commands.message_kwargs(message))
+        return str(sent.id)
 
-    async def recent_bot_messages(self, channel_id: str, limit: int) -> list[PostedMessage]:
+    async def edit(self, channel_id: str, message_id: str, message: Reply) -> bool:
+        """그 자리에서 고친다. 메시지가 지워졌으면 False."""
         channel = await self._channel(channel_id)
-        assert self.client.user is not None
-        me = self.client.user.id
+        kwargs = discord_commands.message_kwargs(message)
+        kwargs = {"content": None, "embeds": [], "view": None, **kwargs}
+        try:
+            await channel.get_partial_message(int(message_id)).edit(**kwargs)
+        except discord.NotFound:
+            return False
+        return True
+
+    async def delete(self, channel_id: str, message_id: str) -> None:
+        channel = await self._channel(channel_id)
+        try:
+            await channel.get_partial_message(int(message_id)).delete()
+        except discord.NotFound:
+            pass
+
+    async def own_messages(self, channel_id: str) -> list[Posted]:
+        """출력 채널에 있는 봇 자신의 메시지 전부."""
+        channel = await self._channel(channel_id)
+        me = self.bot_user_id
         return [
-            PostedMessage(m.content, [e.footer.text for e in m.embeds if e.footer.text])
-            async for m in channel.history(limit=limit)
-            if m.author.id == me
+            Posted(
+                str(m.id),
+                m.content,
+                [e.footer.text for e in m.embeds if e.footer.text],
+                [
+                    c.custom_id
+                    for row in m.components
+                    for c in getattr(row, "children", [])
+                    if getattr(c, "custom_id", None)
+                ],
+            )
+            async for m in channel.history(limit=None)
+            if str(m.author.id) == me
         ]

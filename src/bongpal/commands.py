@@ -1,23 +1,23 @@
-"""슬래시 명령의 권한과 업무/채널 변경 로직. 화면과 버튼은 `panels`에 있다.
+"""슬래시 명령의 권한과 채널/부서 변경 로직. 화면과 버튼은 `panels`에 있다.
 
 Discord 객체에 의존하지 않는 순수 함수만 둔다. `bot.py`가 상호작용에서 사용자 ID와 역할 ID를 꺼내
 `actor_for`로 권한을 정하고 여기 함수를 부른다. 모든 응답은 본인에게만 보인다(ephemeral).
 
 - 지정 서버의 학생회 역할(또는 관리자 역할)만 명령을 쓸 수 있다.
-- `/review`, `/status`, `/preview`, `/channel *`은 관리자만.
-- 업무 수정/완료는 담당자와 관리자만(`tasks.can_modify_task`).
+- `/review`, `/log`, `/status`, `/preview`, `/channel *`, `/department *`는 관리자만.
+- 일정을 고치는 것은 학생회 구성원 누구나 할 수 있다.
 """
 
 from __future__ import annotations
 
 from datetime import datetime
 
-from bongpal import collector, render, tasks
+from bongpal import collector, items, people, render
 from bongpal.guild import ResolutionResult
-from bongpal.tasks import Actor, PermissionDenied, TaskError
+from bongpal.items import Actor, ItemError, PermissionDenied
 from bongpal.ui import Reply
 
-ADMIN_ONLY = frozenset({"review", "status", "channel", "preview"})
+ADMIN_ONLY = frozenset({"review", "log", "status", "channel", "department", "preview"})
 
 
 def actor_for(
@@ -42,66 +42,59 @@ def check_access(actor: Actor | None, command: str) -> None:
         raise PermissionDenied("관리자만 쓸 수 있어요")
 
 
-# --- 업무 변경 ------------------------------------------------------------------------
+# --- 부서 관리 ------------------------------------------------------------------------
 
 
-def task_create(
-    conn,
-    actor: Actor,
-    now: datetime,
-    *,
-    title: str,
-    due_date: str | None = None,
-    assignee: tuple[str, str] | None = None,
-    description: str = "",
-) -> Reply:
-    tid = tasks.create_task(
-        conn,
-        title=title,
-        description=description,
-        due_date=due_date,
-        assignees=[assignee] if assignee else [],
-        actor=actor,
-        now=now,
-    )
-    return Reply(f"업무 `#{tid}`을(를) 등록했어요.")
+def _reapply(conn, now: datetime) -> tuple[set[int], str]:
+    changed = set(items.refresh_departments(conn, now, only_empty=False))
+    return changed, f" 일정 {len(changed)}건의 부서를 다시 정했어요." if changed else ""
 
 
-def task_edit(
-    conn,
-    actor: Actor,
-    now: datetime,
-    task_id: int,
-    *,
-    title: str | None = None,
-    due_date: str | None = None,
-    clear_due: bool = False,
-    status: str | None = None,
-    assignee: tuple[str, str] | None = None,
-    clear_assignee: bool = False,
-) -> Reply:
-    changes: dict = {}
-    if title is not None:
-        changes["title"] = title
-    if clear_due:
-        changes["due_date"] = None
-    elif due_date is not None:
-        changes["due_date"] = due_date
-    if status is not None:
-        changes["status"] = status
-    if clear_assignee:
-        changes["assignees"] = []
-    elif assignee is not None:
-        changes["assignees"] = [assignee]
-    if not changes:
-        return Reply("바꿀 내용을 하나 이상 입력해 주세요.")
-    task = tasks.update_task(conn, task_id, changes, actor=actor, now=now)
-    return Reply(f"업무 `#{task.id}`을(를) 고쳤어요. (버전 {task.version})")
+def department_role(
+    conn, actor: Actor, now: datetime, resolution: ResolutionResult | None, role_id: str, add: bool
+) -> tuple[Reply, set[int]]:
+    """부서 역할을 넣거나 뺀다. (응답, 부서가 바뀐 일정)"""
+    check_access(actor, "department")
+    if resolution is None:
+        raise ItemError("Discord 설정을 아직 해석하지 못했어요")
+    role = next((r for r in resolution.roles if r.id == role_id), None)
+    if role is None or role.managed or role.id == resolution.guild_id:
+        raise ItemError("부서로 쓸 수 없는 역할이에요")
+    people.set_department(conn, role.id, role.name, add)
+    people.sync_departments(conn, resolution, now)
+    changed, note = _reapply(conn, now)
+    done = "부서로 등록했어요." if add else "부서 목록에서 뺐어요."
+    return Reply(f"'{render.safe(role.name, 50)}'을(를) {done}{note}"), changed
 
 
-def task_done(conn, actor: Actor, now: datetime, task_id: int) -> Reply:
-    tasks.update_task(conn, task_id, {"status": "COMPLETED"}, actor=actor, now=now)
-    return Reply(f"업무 `#{task_id}`을(를) 완료했어요.")
+def department_channel(
+    conn, actor: Actor, now: datetime, channel: tuple[str, str], role_id: str | None
+) -> tuple[Reply, set[int]]:
+    """채널의 부서를 정한다. 역할이 없으면 부서 없는 채널로 둔다."""
+    check_access(actor, "department")
+    known = people.departments(conn)
+    if role_id is not None and role_id not in known:
+        raise ItemError("먼저 `/department add`로 부서로 등록해 주세요")
+    people.set_channel(conn, channel[0], role_id)
+    changed, note = _reapply(conn, now)
+    name = known[role_id] if role_id else "부서 없음"
+    text = f"'{render.safe(channel[1], 50)}' 채널을 '{render.safe(name, 50)}'(으)로 정했어요."
+    return Reply(text + note), changed
+
+
+def department_list(conn, actor: Actor, resolution: ResolutionResult | None) -> Reply:
+    check_access(actor, "department")
+    names = {c.id: c.name for c in resolution.channels} if resolution else {}
+    mapped: dict[str, list[str]] = {}
+    for channel_id, role_id in people.channel_departments(conn).items():
+        mapped.setdefault(role_id, []).append(names.get(channel_id, "알 수 없는 채널"))
+    lines = ["**부서와 채널**"]
+    for role_id, name in people.departments(conn).items():
+        channels = ", ".join(render.safe(n, 30) for n in sorted(mapped.get(role_id, [])))
+        lines.append(f"{render.safe(name, 40)} · {channels or '연결된 채널 없음'}")
+    if len(lines) == 1:
+        lines.append("등록된 부서가 없어요.")
+    return Reply(render.fit_lines(lines))
 
 
 # --- 채널 관리 ------------------------------------------------------------------------
@@ -124,7 +117,7 @@ def channel_exclude(
     """제외 목록에 넣고 즉시 수집을 멈추고 본문을 지운다. (응답, 해석을 다시 해야 하는지)"""
     check_access(actor, "channel")
     if resolution is None:
-        raise TaskError("Discord 설정을 아직 해석하지 못했어요")
+        raise ItemError("Discord 설정을 아직 해석하지 못했어요")
     matches = _find_channel(resolution, name)
     if len(matches) != 1:
         if not matches:

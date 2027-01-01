@@ -17,22 +17,27 @@ from pydantic import BaseModel, ConfigDict, Field
 
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "prompts" / "analysis_schema.json"
 
-ActionType = Literal["create_task", "create_event", "update_task", "update_event"]
-Status = Literal["PENDING", "IN_PROGRESS", "BLOCKED", "COMPLETED", "CANCELLED", "SCHEDULED"]
+
+class Person(BaseModel):
+    """담당자의 근거. 누구인지는 AI가 아니라 앱이 정한다."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    how: Literal["speaker", "named", "mentioned"]
+    message_id: str
+    name: str | None = Field(max_length=50)
 
 
 class Action(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    type: ActionType
+    type: Literal["create_item", "update_item"]
     target_id: int | None
     title: str | None = Field(max_length=200)
-    description: str | None = Field(max_length=1000)
-    status: Status | None
-    due_date: str | None
-    start_date: str | None
-    start_time: str | None
-    assignee_ids: list[str] | None
+    status: Literal["TODO", "DOING", "DONE", "CANCELLED"] | None
+    date: str | None
+    time: str | None
+    assignees: list[Person] | None
     confidence: Literal["high", "low"]
     reason: str = Field(max_length=300)
     source_message_ids: list[str]

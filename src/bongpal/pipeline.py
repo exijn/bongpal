@@ -1,14 +1,14 @@
-"""정기 실행과 /sync: 수집 → 분석 → 반영 → 게시.
+"""정기 실행과 /sync: 구성원 → 수집 → 분석 → 반영 → 담당자 채우기 → 카드 → 알림.
 
 - 단계마다 `run_log`에 시작/끝/오류를 남긴다. 같은 run_key로 다시 돌면 이미 OK인 단계는 건너뛰고
-  실패한 단계부터 이어 간다. 그래서 게시만 실패했으면 AI를 다시 부르지 않는다.
+  실패한 단계부터 이어 간다. 그래서 카드만 실패했으면 AI를 다시 부르지 않는다.
 - AI 응답은 `analysis_results`에 먼저 저장하고, 반영과 "분석 완료" 표시를 한 트랜잭션에서 한다.
-- 게시 전에 출력 채널의 최근 봇 메시지에서 이번 브리핑 표식을 찾아 이미 올라갔으면 건너뛴다.
-  게시 직후 기록 전에 봇이 죽어도 중복 게시하지 않는다.
+- 카드는 Board가 채널에 있는 메시지와 견줘 맞추고, 알림은 올리기 전에 꼬리말의 표식을 찾는다. 올린
+  직후 기록하기 전에 봇이 죽어도 두 번 올리지 않는다.
 - 잠금은 프로세스 메모리(asyncio.Lock)에만 있다. 강제 종료되면 함께 사라지므로 영구히 남지 않는다.
   시작할 때 RUNNING으로 남은 기록은 INTERRUPTED 실패로 정리한다.
-- 매 실행 시작 시 이름 해석과 공개 범위를 다시 검사한다(수집 단계).
-- AI가 실패하면 기존 DB로 브리핑하고 분석이 실패했다고만 표시한다.
+- 매 실행 시작 시 이름 해석과 공개 범위를 다시 검사한다.
+- 구성원 조회, 수집, AI가 실패해도 기존 DB로 카드와 알림은 올린다. 실패는 `/status`에서 보인다.
 
 Discord와 닿는 부분은 `port` 객체로 받는다(운영은 `bot.DiscordPort`, 테스트는 가짜).
 """
@@ -23,18 +23,25 @@ from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from bongpal import briefing, collector
-from bongpal.ai.apply import BatchContext, apply_result
-from bongpal.ai.context import build_batches
+from bongpal import cards, collector, items, people
+from bongpal.ai.apply import BatchContext, apply_fill, apply_result
+from bongpal.ai.context import build_batches, build_fill_prompt
 from bongpal.ai.provider import AIProvider, ProviderError
+from bongpal.board import Board
+from bongpal.cards import View
 from bongpal.db import transaction
+from bongpal.discord_api import DiscordFetchError
 from bongpal.timeutil import iso
 from bongpal.ui import Reply
 
 logger = logging.getLogger("bongpal.pipeline")
 
-STAGES = ("collect", "analyze", "apply", "post")
-SYNC_STAGES = ("collect", "analyze", "apply")
+SYNC_STAGES = ("people", "collect", "analyze", "apply", "fill", "board")
+MORNING_STAGES = (*SYNC_STAGES, "remind")
+REFRESH_STAGES = ("people", "fill", "board")
+# 실패해도 다음 단계로 간다.
+SOFT_STAGES = frozenset({"people", "collect", "analyze", "fill"})
+FILL_KEY = "fill_pending"
 MAX_ATTEMPTS = 3
 
 
@@ -115,6 +122,8 @@ class Pipeline:
         self.port = port
         self.lock = asyncio.Lock()
         self.clock = None  # 테스트에서 시각을 고정할 때 쓴다
+        self.resolution = None
+        self.board = Board(conn, port, self.view)
 
     def now(self) -> datetime:
         from bongpal.timeutil import utcnow
@@ -128,12 +137,54 @@ class Pipeline:
     def run_key_for(self, kind: str, now: datetime) -> str:
         return f"{now.astimezone(self.tz).date().isoformat()}:{kind}"
 
+    def view(self) -> View:
+        r = self.resolution
+        return View(
+            self.conn,
+            r.guild_id if r else "",
+            (r.output_channel_id or "") if r else "",
+            self.now(),
+            self.settings.tz,
+        )
+
     # --- 단계 -------------------------------------------------------------------
 
-    async def _collect(self, run_key: str) -> tuple[list, dict]:
-        resolution = await self.port.resolve()
-        if not resolution.ok:
+    async def _resolve(self):
+        self.resolution = await self.port.resolve()
+        if not self.resolution.ok or self.resolution.output_channel_id is None:
             raise StageError("CONFIG")
+        return self.resolution
+
+    async def _people(self) -> dict:
+        """구성원과 부서를 새로 읽고, 비어 있는 부서를 채운다."""
+        resolution = await self._resolve()
+        rest, guild_id = self.port.rest, resolution.guild_id
+        full = True
+        try:
+            raw = await rest.members(guild_id)
+        except DiscordFetchError as exc:
+            if exc.status != 403:
+                raise StageError("MEMBERS") from None
+            logger.error(
+                "구성원 목록을 볼 수 없습니다. Discord 개발자 포털에서 봇의 Server Members Intent를"
+                " 켜세요. 그때까지는 대화에 나온 사람만 한 명씩 조회합니다."
+            )
+            full = False
+            try:
+                found = [
+                    await rest.member(guild_id, uid) for uid in people.known_user_ids(self.conn)
+                ]
+            except DiscordFetchError:
+                raise StageError("MEMBERS") from None
+            raw = [m for m in found if m is not None]
+        now = self.now()
+        count = people.save_members(self.conn, raw, resolution, now)
+        people.sync_departments(self.conn, resolution, now)
+        filled = items.refresh_departments(self.conn, now)
+        return {"members": count, "full": int(full), "departments": len(filled)}
+
+    async def _collect(self, run_key: str) -> tuple[list, dict]:
+        resolution = await self._resolve()
         stats = await collector.collect(
             self.conn,
             self.port.rest,
@@ -153,7 +204,7 @@ class Pipeline:
     async def _analyze(self, run_key: str) -> dict:
         now = self.now()
         day = now.astimezone(self.tz).date().isoformat()
-        budget = self.settings.ai_max_calls_per_day - collector.ai_calls_on(self.conn, day)
+        budget = collector.ai_budget(self.conn, day, self.settings.ai_max_calls_per_day)
         if budget <= 0:
             return {"batches": 0, "budget": 0}
         # 이전 실행에서 저장만 하고 반영 못 한 결과의 메시지는 다시 묶지 않는다.
@@ -173,11 +224,10 @@ class Pipeline:
             with transaction(self.conn):
                 self.conn.execute(
                     "INSERT INTO analysis_results (run_key, message_ids, members, today, raw,"
-                    " created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    " created_at) VALUES (?, ?, '{}', ?, ?, ?)",
                     (
                         run_key,
                         json.dumps(batch.message_ids),
-                        json.dumps(batch.context.members, ensure_ascii=False),
                         batch.context.today.isoformat(),
                         raw,
                         iso(now),
@@ -204,7 +254,6 @@ class Pipeline:
             ids = json.loads(row["message_ids"])
             ctx = BatchContext(
                 message_ids=set(ids),
-                members=json.loads(row["members"]),
                 today=date.fromisoformat(row["today"]),
             )
             now = self.now()
@@ -217,7 +266,7 @@ class Pipeline:
                     "UPDATE analysis_results SET applied = 1, raw = NULL WHERE id = ?",
                     (row["id"],),
                 )
-            created += len(report.created_tasks) + len(report.created_events)
+            created += len(report.created)
             proposals += len(report.proposals)
             rejected += len(report.rejected)
             schema_errors += 0 if report.ok else 1
@@ -229,37 +278,63 @@ class Pipeline:
             "schema_errors": schema_errors,
         }
 
-    async def _post(self, run_key: str, kind: str, analysis_failed: bool) -> dict:
-        resolution = await self.port.resolve()
-        if not resolution.ok or resolution.output_channel_id is None:
-            raise StageError("CONFIG")
-        channel_id = resolution.output_channel_id
-        try:
-            b = briefing.build(
-                kind,
-                self.conn,
-                resolution.guild_id,
-                self.now(),
-                self.settings.tz,
-                briefing.marker(run_key),
-                analysis_failed=analysis_failed,
-            )
-        except Exception:
-            logger.exception("브리핑 생성 실패")
-            b = briefing.Briefing(briefing.failure_message(run_key))
+    async def _fill(self) -> dict:
+        """합치기 전부터 있던 일정의 빈 담당자를 원본 메시지로 한 번 채운다.
 
+        호출 한도가 차면 남은 것은 다음 실행에서 잇는다.
+        """
+        row = self.conn.execute("SELECT value FROM app_meta WHERE key = ?", (FILL_KEY,)).fetchone()
+        waiting = json.loads(row[0]) if row else []
+        filled: list[int] = []
+        day = self.now().astimezone(self.tz).date().isoformat()
+        while waiting and self.provider.can_analyze:
+            if collector.ai_budget(self.conn, day, self.settings.ai_max_calls_per_day) <= 0:
+                break
+            built = build_fill_prompt(self.conn, waiting, self.settings.tz)
+            if built is None:
+                asked = list(waiting)  # 채울 것이 남지 않았다
+            else:
+                prompt, asked = built
+                collector.record_ai_call(self.conn, day)
+                try:
+                    raw = await self.provider.analyze(prompt)
+                except ProviderError as exc:
+                    raise StageError(f"AI_{exc.kind}") from None
+                filled += apply_fill(self.conn, raw, asked, self.now())
+            waiting = [i for i in waiting if i not in asked]
+            with transaction(self.conn):
+                self.conn.execute(
+                    "UPDATE app_meta SET value = ? WHERE key = ?", (json.dumps(waiting), FILL_KEY)
+                )
+        return {"filled": len(filled), "left": len(waiting)}
+
+    async def _board(self) -> dict:
+        await self._resolve()
         try:
-            recent = await self.port.recent_bot_messages(channel_id, 50)
+            stats = await self.board.sync()
         except Exception:
-            raise StageError("POST_CHECK") from None
-        already = briefing.is_posted(recent, run_key)
-        if not already:
-            try:
-                await self.port.post(channel_id, b.message)
-            except Exception:
-                raise StageError("POST") from None
-        collector.mark_announced(self.conn, b.announced_source_ids)
-        return {"posted": int(not already), "already": int(already)}
+            logger.exception("카드 맞추기 실패")
+            raise StageError("BOARD") from None
+        return {"posted": stats.posted, "edited": stats.edited, "deleted": stats.deleted}
+
+    async def _remind(self) -> dict:
+        await self._resolve()
+        v = self.view()
+        due = cards.due_reminders(self.conn, v.today)
+        if not due:
+            return {"posted": 0}
+        marker = f"{cards.REMINDER_MARKER}{v.today.isoformat()}"
+        try:
+            own = await self.port.own_messages(v.channel_id)
+            already = any(marker in m.footers for m in own)
+            if not already:
+                await self.port.send(v.channel_id, cards.reminder(v, due))
+        except Exception:
+            logger.exception("알림 게시 실패")
+            raise StageError("REMIND") from None
+        with transaction(self.conn):
+            cards.record_reminders(self.conn, due, self.now())
+        return {"posted": int(not already), "items": sum(len(x) for x in due.values())}
 
     # --- 실행 -------------------------------------------------------------------
 
@@ -294,12 +369,14 @@ class Pipeline:
             if stage_status(self.conn, run_key, stage) in ("OK", "SKIPPED"):
                 continue
             if stage == "analyze" and analysis_failed:
-                # 이번 실행에서 이미 분석이 실패했다. 다시 시도해 한도를 쓰지 않고 기존 DB로 간다.
+                # 이번 실행에서 이미 분석이 실패했다. 다시 시도해 한도를 쓰지 않는다.
                 continue
             log_id = _start_stage(self.conn, run_key, stage, self.now())
             try:
                 excluded, detail = None, None
-                if stage == "collect":
+                if stage == "people":
+                    detail = await self._people()
+                elif stage == "collect":
                     excluded, detail = await self._collect(run_key)
                 elif stage == "analyze":
                     if not self.provider.can_analyze:
@@ -309,25 +386,30 @@ class Pipeline:
                     detail = await self._analyze(run_key)
                 elif stage == "apply":
                     detail = self._apply()
+                elif stage == "fill":
+                    detail = await self._fill()
+                elif stage == "board":
+                    detail = await self._board()
                 else:
-                    detail = await self._post(run_key, kind, analysis_failed)
+                    detail = await self._remind()
                 _finish_stage(self.conn, log_id, "OK", self.now(), None, excluded, detail)
             except StageError as exc:
                 _finish_stage(self.conn, log_id, "FAILED", self.now(), str(exc))
                 logger.warning("실행 %s 단계 %s 실패: %s", run_key, stage, exc)
-                if stage in ("collect", "analyze"):
-                    # 수집이나 분석이 실패해도 기존 DB로 브리핑한다.
-                    analysis_failed = True
-                    self._set_run(run_key, "RUNNING", True)
+                if stage in SOFT_STAGES:
+                    if stage in ("collect", "analyze"):
+                        analysis_failed = True
+                        self._set_run(run_key, "RUNNING", True)
                     continue
                 failed_stage = stage
                 break
             except Exception:
                 logger.exception("실행 %s 단계 %s 예외", run_key, stage)
                 _finish_stage(self.conn, log_id, "FAILED", self.now(), "UNEXPECTED")
-                if stage in ("collect", "analyze"):
-                    analysis_failed = True
-                    self._set_run(run_key, "RUNNING", True)
+                if stage in SOFT_STAGES:
+                    if stage in ("collect", "analyze"):
+                        analysis_failed = True
+                        self._set_run(run_key, "RUNNING", True)
                     continue
                 failed_stage = stage
                 break
@@ -343,10 +425,17 @@ class Pipeline:
             row = self.conn.execute("SELECT * FROM runs WHERE run_key = ?", (key,)).fetchone()
             if row is not None and row["status"] == "DONE":
                 return RunOutcome(key, True, bool(row["analysis_failed"]))
-            return await self._run_stages(key, kind, STAGES)
+            stages = MORNING_STAGES if kind == "morning" else SYNC_STAGES
+            return await self._run_stages(key, kind, stages)
+
+    async def refresh(self, name: str, run_key: str | None = None) -> RunOutcome:
+        """시작할 때(start)와 자정(daily): 수집과 분석 없이 카드를 맞춘다(D-day, 사라진 카드)."""
+        async with self.lock:
+            key = run_key or f"{name}:{iso(self.now())}"
+            return await self._run_stages(key, "sync", REFRESH_STAGES)
 
     async def run_sync(self) -> RunOutcome:
-        """/sync: 게시 없이 수집/분석/반영. 다른 실행 중이면 바로 거절한다."""
+        """/sync: 알림 없이 수집, 분석, 카드 맞추기. 다른 실행 중이면 바로 거절한다."""
         if self.lock.locked():
             return RunOutcome("", False, False, skipped_busy=True)
         async with self.lock:
@@ -357,34 +446,16 @@ class Pipeline:
         outcome = await self.run_sync()
         if outcome.skipped_busy:
             return Reply("다른 실행이 진행 중이에요. 잠시 뒤 다시 해 주세요.")
+        if not outcome.done:
+            return Reply("카드를 맞추지 못했어요. `/status`로 확인해 주세요.")
         if outcome.analysis_failed:
             return Reply("수집은 했지만 분석 중 문제가 있었어요. `/status`로 확인해 주세요.")
         if not self.provider.can_analyze:
             return Reply("수집을 마쳤어요. AI 분석은 꺼져 있어 메시지를 대기 상태로 두었어요.")
-        return Reply("수집과 분석을 마쳤어요. `/todo`, `/review`로 확인해 주세요.")
+        return Reply("수집과 분석을 마쳤어요. 새 일정은 카드로, 애매한 것은 `/review`에 있어요.")
 
     def attempts(self, run_key: str) -> int:
         row = self.conn.execute(
             "SELECT attempts FROM runs WHERE run_key = ?", (run_key,)
         ).fetchone()
         return int(row[0]) if row else 0
-
-    def incomplete_today(self, kind: str) -> str | None:
-        key = self.run_key_for(kind, self.now())
-        row = self.conn.execute("SELECT status FROM runs WHERE run_key = ?", (key,)).fetchone()
-        return key if row is not None and row["status"] != "DONE" else None
-
-    async def post_failure_notice(self, run_key: str) -> bool:
-        """재시도를 다 써도 실패하면 오류 내용 없는 짧은 안내만 올린다. 이미 올렸으면 건너뛴다."""
-        try:
-            resolution = await self.port.resolve()
-            if resolution.output_channel_id is None:
-                return False
-            recent = await self.port.recent_bot_messages(resolution.output_channel_id, 50)
-            if briefing.is_posted(recent, run_key):
-                return False
-            await self.port.post(resolution.output_channel_id, briefing.failure_message(run_key))
-            return True
-        except Exception:
-            logger.exception("실패 안내 게시 실패")
-            return False

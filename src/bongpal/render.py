@@ -1,4 +1,4 @@
-"""명령어 응답과 브리핑에 쓰는 표시 도구.
+"""카드, 목록, 명령 응답에 쓰는 표시 도구.
 
 AI나 사용자가 쓴 글(제목, 이름)은 멘션과 마크다운을 무력화해서 넣는다. 그래도 게시할 때는 항상
 `AllowedMentions.none()`을 함께 쓴다(이중 방어).
@@ -10,21 +10,12 @@ import re
 import sqlite3
 from datetime import date
 
-from bongpal.tasks import Event, Task
+from bongpal import people
 
 DISCORD_LIMIT = 2000
-TITLE_LIMIT = 50
-MAX_NAMES = 3
-# embed 하나의 목록 글자 수. embed 세 개와 안내, 꼬리말을 더해도 메시지당 6000자를 넘지 않는다.
-LIST_BUDGET = 1500
-STATUS_LABELS = {
-    "PENDING": "대기",
-    "IN_PROGRESS": "진행 중",
-    "BLOCKED": "막힘",
-    "COMPLETED": "완료",
-    "CANCELLED": "취소",
-    "SCHEDULED": "예정",
-}
+MAX_NAMES = 5
+STATUS_LABELS = {"TODO": "시작 전", "DOING": "진행 중", "DONE": "진행 완료"}
+HIDDEN_LABELS = {"NOT_ITEM": "일정 아님", "CANCELLED": "취소"}
 WEEKDAYS = "월화수목금토일"
 
 ZWSP = chr(0x200B)  # 폭 없는 공백
@@ -63,89 +54,49 @@ def source_link(conn: sqlite3.Connection, guild_id: str, message_ids: list[str])
     return next((link for link in links if link), None)
 
 
-def title_link(
-    conn: sqlite3.Connection,
-    guild_id: str,
-    title: str,
-    message_ids: list[str],
-    limit: int = TITLE_LIMIT,
-) -> str:
-    """제목을 원본 메시지 링크로 만든다. 근거 메시지가 없으면 제목만."""
-    link = source_link(conn, guild_id, message_ids)
-    if link is None:
+def channel_link(guild_id: str, channel_id: str, message_id: str) -> str:
+    return f"https://discord.com/channels/{guild_id}/{channel_id}/{message_id}"
+
+
+def link(title: str, url: str | None, limit: int) -> str:
+    """제목을 링크로 만든다. 주소가 없으면 제목만."""
+    if url is None:
         return safe(title, limit)
     # 링크 글 안의 대괄호와 URL은 링크를 깨뜨리므로 모양이 같은 글자로 바꾼다.
     text = plain(title, limit).replace("[", "［").replace("]", "］")
     text = text.replace("://", ":" + ZWSP + "//")
-    return f"[{safe(text, limit + 10)}]({link})"
+    return f"[{safe(text, limit + 10)}]({url})"
 
 
 def long_date(value: str) -> str:
-    return f"{value}({WEEKDAYS[date.fromisoformat(value).weekday()]})"
+    d = date.fromisoformat(value)
+    return f"{d.month}/{d.day}({WEEKDAYS[d.weekday()]})"
 
 
-def due_label(due: str | None, today: date) -> str:
-    """마감일의 짧은 표시: 2일 지남, 오늘, 내일, D-2, 기한 없음."""
-    if due is None:
-        return "기한 없음"
-    days = (date.fromisoformat(due) - today).days
+def due_label(value: str | None, today: date) -> str:
+    """짧은 표시: 2일 지남, 오늘, 내일, D-2, 미정."""
+    if value is None:
+        return "미정"
+    days = (date.fromisoformat(value) - today).days
     if days < 0:
         return f"{-days}일 지남"
     return {0: "오늘", 1: "내일"}.get(days, f"D-{days}")
 
 
-def day_label(value: str, today: date) -> str:
-    d = date.fromisoformat(value)
-    return {0: "오늘", 1: "내일"}.get((d - today).days, f"{d.month}/{d.day}")
+def when(value: str | None, time: str | None) -> str:
+    """1/3(일) 16:30. 날짜가 없으면 미정."""
+    if value is None:
+        return "미정"
+    return long_date(value) + (f" {time}" if time else "")
 
 
-def names(people: list[tuple[str, str]]) -> str:
-    if not people:
-        return "담당자 없음"
-    shown = ", ".join(safe(name, 20) for _, name in people[:MAX_NAMES])
-    rest = len(people) - MAX_NAMES
+def names(assignees: list[tuple[str, str]]) -> str:
+    """담당자 이름(학번은 뺀다)."""
+    if not assignees:
+        return "미확인"
+    shown = ", ".join(safe(people.real_name(name), 20) for _, name in assignees[:MAX_NAMES])
+    rest = len(assignees) - MAX_NAMES
     return shown + (f" 외 {rest}명" if rest > 0 else "")
-
-
-def task_item(
-    conn: sqlite3.Connection,
-    guild_id: str,
-    task: Task,
-    today: date,
-    *,
-    label: str | None = None,
-    show_status: bool = False,
-) -> str:
-    """두 줄: `오늘` [제목](원본) / 작은 글씨로 담당자."""
-    title = title_link(conn, guild_id, task.title, task.source_message_ids)
-    who = names(task.assignees)
-    if show_status and task.status != "PENDING":
-        who += f" · {STATUS_LABELS.get(task.status, task.status)}"
-    return f"`{label or due_label(task.due_date, today)}` {title}\n-# {who}"
-
-
-def event_item(conn: sqlite3.Connection, guild_id: str, event: Event, today: date) -> str:
-    """한 줄: `오늘 16:30` [제목](원본)."""
-    when = day_label(event.start_date, today)
-    if event.start_time:
-        when += f" {event.start_time}"
-    title = title_link(conn, guild_id, event.title, event.source_message_ids)
-    return f"`{when}` {title}"
-
-
-def fit_items(items: list[str], *, max_items: int, budget: int = LIST_BUDGET) -> str:
-    """개수와 글자 수 안에서 넣고 나머지는 "외 N건"으로 줄인다."""
-    out: list[str] = []
-    used = 0
-    reserve = 20  # "외 N건" 자리
-    for item in items[:max_items]:
-        if used + size(item) + 1 + reserve > budget:
-            break
-        out.append(item)
-        used += size(item) + 1
-    if len(out) < len(items):
-        out.append(f"외 {len(items) - len(out)}건")
-    return "\n".join(out)
 
 
 def fit_lines(lines: list[str], limit: int = DISCORD_LIMIT) -> str:

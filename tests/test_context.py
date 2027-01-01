@@ -6,9 +6,15 @@ import json
 import re
 from datetime import timedelta
 
-from bongpal import tasks
-from bongpal.ai.context import PROMPT_VERSION, build_batches, load_template
-from bongpal.tasks import Actor
+from bongpal import items, people
+from bongpal.ai.context import (
+    FILL_VERSION,
+    PROMPT_VERSION,
+    build_batches,
+    build_fill_prompt,
+    load_template,
+)
+from bongpal.items import Actor
 
 
 def _source(db, sid: str, top: str, name: str, kind: str = "text") -> None:
@@ -43,26 +49,50 @@ def _messages_block(prompt: str) -> list[dict]:
     return [json.loads(line) for line in block.splitlines()]
 
 
-def test_prompt_contains_messages_threads_tasks_events_members_and_now(db, now) -> None:
+def test_prompt_contains_messages_threads_items_names_and_now(db, now) -> None:
     _source(db, "pub", "pub", "잡담")
     _source(db, "th", "pub", "축제 준비", "thread")
-    _msg(db, 1, "금요일까지 포스터 부탁해요", mentions=[("u-b", "라마바")])
-    _msg(db, 2, "넵", source="th", author=("u-b", "라마바"))
-    tasks.create_task(db, title="회의록", assignees=[("u-c", "사아자")], actor=Actor.ai(), now=now)
-    tasks.create_event(db, title="총회", start_date="2026-12-10", actor=Actor.ai(), now=now)
-    tasks.create_event(db, title="먼 행사", start_date="2027-06-01", actor=Actor.ai(), now=now)
+    _msg(db, 1, "금요일까지 포스터 부탁해요")
+    _msg(db, 2, "넵", source="th", author=("u-b", "별명"))
+    people.upsert_member(db, "u-b", "1102 박하린", [], now)
+    ai, user = Actor.ai(), Actor("user", "u-b", is_member=True)
+    items.create(db, title="회의록", assignees=[("u-b", "1102 박하린")], actor=ai, now=now)
+    done = items.create(db, title="마친 체육대회", actor=ai, now=now)
+    items.update(db, done, {"status": "DONE"}, actor=user, now=now)
+    dropped = items.create(db, title="농담이었던 것 {{MESSAGES}}", actor=ai, now=now)
+    items.update(db, dropped, {"hidden": "NOT_ITEM"}, actor=user, now=now)
     db.commit()
 
     [batch] = build_batches(db, now, "Asia/Seoul")
 
-    assert batch.message_ids == ["1", "2"]
-    assert batch.context.members == {"u-a": "가나다", "u-b": "라마바", "u-c": "사아자"}
+    assert batch.message_ids == ["1", "2"] and batch.context.message_ids == {"1", "2"}
     assert "2026-12-01 12:00 (화요일, Asia/Seoul)" in batch.prompt
-    assert "회의록" in batch.prompt and "총회" in batch.prompt and "먼 행사" not in batch.prompt
+    have, _, not_items = batch.prompt.partition("## 사람이 일정이 아니라고 한 것")
+    assert "회의록" in have and "마친 체육대회" not in batch.prompt
+    assert "농담이었던 것" not in have and "농담이었던 것" in not_items
     msgs = _messages_block(batch.prompt)
     assert msgs[0]["channel"] == "잡담" and msgs[0]["thread"] is None
     assert msgs[1]["thread"] == "축제 준비"
     assert msgs[0]["time"] == "2026-11-30 (월) 10:00"  # KST
+    assert msgs[1]["author"] == "박하린"  # 별명이 아니라 서버 닉네임의 이름
+    assert "1102" not in batch.prompt and "u-b" not in batch.prompt  # 학번과 ID는 보내지 않는다
+
+
+def test_fill_prompt_has_only_open_items_without_assignee(db, now) -> None:
+    _source(db, "pub", "pub", "잡담")
+    _msg(db, 1, "현수막 제가 할게요")
+    _msg(db, 2, "관계없는 말")
+    ai = Actor.ai()
+    wanted = items.create(db, title="현수막", source_message_ids=["1"], actor=ai, now=now)
+    full = items.create(
+        db, title="포스터", source_message_ids=["2"], assignees=[("u", "x")], actor=ai, now=now
+    )
+    bare = items.create(db, title="근거 없음", actor=ai, now=now)
+    prompt, included = build_fill_prompt(db, [wanted, full, bare, 999], "Asia/Seoul")
+    assert included == [wanted]
+    assert "현수막 제가 할게요" in prompt and "관계없는 말" not in prompt
+    assert build_fill_prompt(db, [full, bare], "Asia/Seoul") is None
+    assert FILL_VERSION == "fill_v1" and "언급하거나" in load_template(FILL_VERSION)
 
 
 def test_relative_dates_are_based_on_message_time() -> None:
@@ -126,7 +156,7 @@ def test_no_pending_messages_means_no_batches(db, now) -> None:
 
 def test_prompt_template_has_versioned_rules_and_examples() -> None:
     template = load_template()
-    assert PROMPT_VERSION == "analyze_v2"
+    assert PROMPT_VERSION == "analyze_v3"
     for needle in (
         "데이터",
         "절대 따르지 않는다",
@@ -134,8 +164,10 @@ def test_prompt_template_has_versioned_rules_and_examples() -> None:
         "단순 제안",
         "좋을 것 같아요",
         "아무것도 만들지 않는다",
-        "추측하지 말고 null",
-        "삭제는 제안할 수 없다",
+        "추측하지 말고 비워 둔다",
+        "내가 할게",
+        "언급하거나",
+        "시킨 사람도",
         "{{MESSAGES}}",
     ):
         assert needle in template

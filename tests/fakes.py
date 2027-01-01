@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import itertools
 from datetime import datetime, timedelta
 
-from bongpal import render, ui
-from bongpal.briefing import PostedMessage
+from bongpal import collector, render, ui
+from bongpal.cards import Posted
 from bongpal.discord_api import DiscordFetchError
 from bongpal.guild import build_resolution
 from bongpal.timeutil import iso, snowflake_from_time
@@ -52,10 +53,20 @@ class FakeRest:
         self.fail_channels: set[str] = set()
         self.fail_after_calls: dict[str, int] = {}  # 채널 -> 이 횟수만큼 성공한 뒤 실패
         self.calls: dict[str, int] = {}
+        self.people: list[dict] = []
+        self.members_intent = True
         self.on_fetch = None  # 조회 직후 부르는 훅 (테스트에서 도중 제외를 흉내 낸다)
 
     def add(self, channel_id: str, *msgs: dict) -> None:
         self.messages.setdefault(channel_id, []).extend(msgs)
+
+    async def members(self, guild_id: str) -> list[dict]:
+        if not self.members_intent:
+            raise DiscordFetchError("GET members -> HTTP 403", 403)
+        return list(self.people)
+
+    async def member(self, guild_id: str, user_id: str) -> dict | None:
+        return next((m for m in self.people if m["user"]["id"] == user_id), None)
 
     def add_thread(self, thread_id: str, parent_id: str, name: str, archived: bool = False) -> None:
         t = {"id": thread_id, "parent_id": parent_id, "name": name, "type": 11}
@@ -122,6 +133,58 @@ def resolution(channels: list[dict], excluded: set[str] | None = None, member_ro
     )
 
 
+def person(id_: str, nick: str, roles=(), bot: bool = False) -> dict:
+    return {"user": {"id": id_, "username": "x", "bot": bot}, "nick": nick, "roles": list(roles)}
+
+
+class FakeBoardPort:
+    """출력 채널을 메모리에 흉내 낸 포트. 메시지는 ID -> Reply."""
+
+    def __init__(self, conn, channels: list[dict]) -> None:
+        self.conn = conn
+        self.channels = channels
+        self.rest = FakeRest()
+        self.bot_user_id = BOT_ID
+        self.messages: dict[str, object] = {}
+        self.ids = itertools.count(1)
+        self.calls: list[tuple[str, str]] = []
+        self.fail_sends = 0
+        self.crash_after_send: BaseException | None = None
+
+    async def resolve(self):
+        return resolution(self.channels, collector.excluded_ids(self.conn))
+
+    async def send(self, channel_id: str, message) -> str:
+        assert channel_id == "out"
+        if self.fail_sends:
+            self.fail_sends -= 1
+            raise RuntimeError("Discord 503")
+        mid = str(next(self.ids))
+        self.messages[mid] = message
+        self.calls.append(("send", mid))
+        if self.crash_after_send is not None:
+            crash, self.crash_after_send = self.crash_after_send, None
+            raise crash
+        return mid
+
+    async def edit(self, channel_id: str, message_id: str, message) -> bool:
+        if message_id not in self.messages:
+            return False
+        self.messages[message_id] = message
+        self.calls.append(("edit", message_id))
+        return True
+
+    async def delete(self, channel_id: str, message_id: str) -> None:
+        self.messages.pop(message_id, None)
+        self.calls.append(("delete", message_id))
+
+    async def own_messages(self, channel_id: str) -> list[Posted]:
+        return [as_posted(mid, m) for mid, m in reversed(self.messages.items())]
+
+    def texts(self) -> list[str]:
+        return [flat(m) for m in self.messages.values()]
+
+
 def days_ago(now: datetime, days: float) -> datetime:
     return now - timedelta(days=days)
 
@@ -134,9 +197,17 @@ def flat(reply) -> str:
     return "\n".join(p for p in parts if p)
 
 
-def as_posted(message) -> PostedMessage:
-    """게시한 메시지를 Discord에서 다시 읽었을 때의 모양."""
-    return PostedMessage(message.text, [e.footer.text for e in message.embeds if e.footer.text])
+def custom_ids(reply) -> list[str]:
+    out = []
+    for row in reply.rows:
+        out += [b.custom_id for b in row if not b.url] if isinstance(row, list) else [row.custom_id]
+    return out
+
+
+def as_posted(message_id: str, reply) -> Posted:
+    """올린 메시지를 Discord에서 다시 읽었을 때의 모양."""
+    footers = [e.footer.text for e in reply.embeds if e.footer.text]
+    return Posted(message_id, reply.text, footers, custom_ids(reply))
 
 
 def assert_limits(reply) -> None:
@@ -149,16 +220,17 @@ def assert_limits(reply) -> None:
         total += sum(sizes)
     assert total <= 6000
     assert len(reply.rows) <= 5
-    ids = []
     for row in reply.rows:
         if isinstance(row, ui.Select):
-            assert 1 <= len(row.options) <= 25
-            ids.append(row.custom_id)
+            assert 1 <= len(row.options) <= 25 and len(row.placeholder) <= 150
             assert len({o.value for o in row.options}) == len(row.options)
+            assert sum(o.default for o in row.options) <= 1
             for o in row.options:
                 assert 1 <= len(o.label) <= 100 and len(o.description or "") <= 100
+        elif isinstance(row, ui.UserSelect):
+            assert len(row.user_ids) <= row.max_values <= 25 and len(row.placeholder) <= 150
         else:
             assert 1 <= len(row) <= 5
-            ids += [b.custom_id for b in row]
             assert all(len(b.label) <= 80 for b in row)
+    ids = custom_ids(reply)
     assert len(set(ids)) == len(ids) and all(len(i) <= 100 for i in ids)

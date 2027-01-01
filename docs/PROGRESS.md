@@ -5,9 +5,9 @@
 ## 현재 상태
 
 - 완료: T1~T12 전부, 배포 전 수정, 첫 배포(healthy), Codex 로그인, `AI_PROVIDER=codex` 전환, 실제 분석 한 번.
-- 완료: 브리핑과 명령 화면을 embed와 버튼으로 개편(`ui.py`, `render.py`, `briefing.py`, `panels.py`).
-- 다음 단계: 사용자가 `/preview`와 `docs/CHECKLIST.md`의 남은 항목을 Discord에서 확인한다. 운영 DB는 v2로 다시
-  분석한 결과로 바꿨다(아래 기록). 일정은 고치는 명령이 없다.
+- 완료: 브리핑을 없애고 일정 카드, 목록, 아침 알림으로 바꿈(`items.py`, `people.py`, `cards.py`, `board.py`).
+- 다음 단계: 사용자가 `docs/CHECKLIST.md`의 "카드와 목록"부터 Discord에서 확인하고, 개발자 포털에서 Server Members
+  Intent를 켠다. 학사일정 안내(PLAN "나중에 할 일")는 아직 만들지 않는다.
 - 배포: `DEPLOY_ENABLED=true`. 코드가 바뀐 main push는 자동 배포된다.
 - CI: test(ruff, pytest), image(Docker 빌드 + `deploy/image-check.sh` + `deploy/deploy-check.sh`), deploy(건너뜀).
 
@@ -182,3 +182,15 @@
 - AI 호출은 사용자 승인으로 이날만 한도 10회를 넘겨 13회 기록했다(설정은 그대로). 그래서 이날 저녁 실행은 새 메시지를
   분석하지 않고 다음 실행으로 넘긴다.
 - 확인 못 함: 사람이 Discord에서 본 모양과 버튼 동작.
+
+### 일정 카드로 개편 (2027-01-01)
+
+- `migrations/0005_items.sql`: 업무와 일정을 items 하나로. `people.py`(이름 맞추기, 부서), `items.py`(변경, 동시 수정,
+  되돌리기, 제안), `cards.py`(모양, 알림), `board.py`(채널과 맞추기), `panels.py`(수정 화면), 프롬프트 `analyze_v3`,
+  `fill_v1`. `tasks.py`, `briefing.py`는 없앴다.
+- 실행한 검증: ruff check, ruff format --check, pytest 278개 통과(로컬, 세 부분으로 나눠 실행). 운영 DB 복사본으로 서버
+  컨테이너 안에서 migration, 구성원과 부서, 실제 Codex로 담당자 채우기, 카드와 목록 만들기를 미리 돌렸다(채널에는
+  아무것도 안 올림). 무결성 이상 없고 목록은 Discord 제한 안이다. 복사본은 지웠다.
+- 담당자 채우기는 5건을 물었고 채운 것은 0건이다. 원문을 직접 대조했고 담당자가 적힌 것은 없었다.
+- Server Members Intent는 아직 꺼져 있다(API 플래그와 403으로 확인). 한 명씩 조회하는 방식으로 동작한다.
+- 확인 못 함: 사람이 Discord에서 본 모양과 버튼 동작, 실제 아침 알림, Intent를 켠 상태의 전체 구성원 조회.

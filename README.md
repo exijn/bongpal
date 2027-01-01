@@ -1,6 +1,6 @@
 # 박봉팔 (Bongpal)
 
-학생회 Discord 대화에서 업무와 일정을 추출해 추적하고, 하루 두 번 브리핑하는 봇.
+학생회 Discord 대화에서 일정을 추출해 카드로 추적하고, 다가온 일정을 아침에 알리는 봇.
 
 - 규칙: [AGENTS.md](./AGENTS.md) · 계획: [docs/PLAN.md](./docs/PLAN.md) · 진행: [docs/PROGRESS.md](./docs/PROGRESS.md)
 - 배포: [docs/DEPLOY.md](./docs/DEPLOY.md) · 배포 후 확인: [docs/CHECKLIST.md](./docs/CHECKLIST.md)
@@ -9,9 +9,14 @@
 
 1. 지정 서버의 텍스트/공지 채널, 공개 스레드, 포럼 포스트를 수집한다. 출력 채널을 볼 수 있는 모든 사람이
    볼 수 있는 채널만 모으고, 제외 목록과 비공개 채널은 모으지 않는다.
-2. AI(Codex CLI, ChatGPT 로그인)가 새 메시지에서 업무와 일정을 **제안**한다. 앱이 검증해서 근거가 명확한
+2. AI(Codex CLI, ChatGPT 로그인)가 새 메시지에서 일정을 하루 두 번 **제안**한다. 앱이 검증해서 근거가 명확한
    신규 항목만 바로 등록하고, 나머지(불확실한 신규, 기존 항목의 모든 변경)는 관리자 검토(`/review`)로 보낸다.
-3. 아침/저녁에 DB 내용으로 브리핑을 출력 채널에 메시지 하나로 올린다. 버튼 응답은 누른 사람에게만 보인다.
+3. 출력 채널에 일정 하나당 카드 하나와 날짜순 목록 하나를 둔다. 바뀌면 새로 올리지 않고 그 자리에서 고친다.
+   학생회 구성원은 누구나 카드에서 상태, 담당자, 부서, 날짜를 고칠 수 있고, 모든 변경은 기록되며 되돌릴 수 있다.
+4. 아침에 3일 전, 1일 전인 일정과 날짜가 지난 일정을 메시지 하나로 알린다. 멘션과 DM은 쓰지 않는다.
+
+Discord 개발자 포털에서 봇의 **Message Content Intent**와 **Server Members Intent**를 켠다. 뒤의 것이 꺼져 있으면
+오류를 로그에 남기고, 대화에 나온 사람만 한 명씩 조회해 계속 동작한다.
 
 ## 설정 (`.env`, 서버에만)
 
@@ -25,7 +30,7 @@
 | `ADMIN_ROLES` | 관리자 역할 이름들, 쉼표 구분 (필수) |
 | `OUTPUT_CHANNEL` | 출력 채널 이름의 일부, 유일하게 맞아야 함 (필수) |
 | `EXCLUDED_CHANNELS` | 제외할 채널/카테고리 이름의 일부. 최초 실행 때 한 번만 DB에 들어간다 |
-| `TZ`, `MORNING_BRIEFING_TIME`, `EVENING_BRIEFING_TIME` | 기본 `Asia/Seoul`, `07:30`, `21:30` |
+| `TZ`, `MORNING_BRIEFING_TIME`, `EVENING_BRIEFING_TIME` | 분석 시각. 기본 `Asia/Seoul`, `07:30`(알림 포함), `21:30` |
 | `INITIAL_BACKFILL_DAYS`, `MESSAGE_RETENTION_DAYS`, `RESCAN_DAYS` | 기본 14, 30, 7 |
 | `AI_PROVIDER` | `mock`(분석 안 함, 기본) 또는 `codex` |
 | `AI_TIMEOUT_SECONDS`, `AI_MAX_CALLS_PER_DAY` | 기본 300, 10 |
@@ -63,11 +68,11 @@ docker compose exec -u bongpal-ai -e HOME=/home/bongpal-ai bongpal codex login s
 
 | 명령 | 누가 |
 | --- | --- |
-| `/todo`, `/mytodo`, `/today`, `/task create` | 학생회 |
-| 브리핑 버튼: 내 업무, 전체 업무, 완료 처리, 업무 추가 | 학생회 (완료와 수정은 담당자, 관리자) |
-| `/task edit`, `/task done` | 담당자, 관리자 (담당자가 없으면 관리자만) |
-| `/sync` (지금 수집/분석) | 학생회 |
-| `/review` (제안을 하나씩 승인/반려), `/status`, `/preview` (브리핑 미리보기), `/channel exclude\|include\|list` | 관리자 |
+| `/list`, `/my` (열린 일정, 내 일정), `/sync` (지금 수집/분석) | 학생회 |
+| 카드와 목록의 상태 메뉴, [수정], [변경 기록], [일정 추가] | 학생회 |
+| `/review` (제안을 하나씩 승인/반려), `/log` (최근 변경, 지운 일정 되살리기) | 관리자 |
+| `/status`, `/preview` (목록, 카드, 알림 미리보기) | 관리자 |
+| `/channel exclude\|include\|list`, `/department list\|add\|remove\|channel` | 관리자 |
 
 ## 백업과 복구
 
@@ -84,9 +89,10 @@ docker compose exec -u bongpal-ai -e HOME=/home/bongpal-ai bongpal codex login s
 | --- | --- |
 | 컨테이너가 계속 재시작 | `docker compose logs --tail 100 bongpal`. "필수 환경변수 누락", "Discord 로그인 실패"면 `.env` |
 | 로그에 "설정 해석 실패" | 그 이름이 0개/2개 이상 맞음. `.env`의 이름을 고친 뒤 `docker compose up -d` |
-| 브리핑이 안 올라옴 | `/status`의 post 단계 오류. 출력 채널에 봇 권한(View, Send, Read History)이 있는지 |
+| 카드나 알림이 안 올라옴 | `/status`의 카드, 알림 단계 오류. 출력 채널에 봇 권한(View, Send, Read History)이 있는지 |
 | `/status`에 `AI_AUTH` | Codex 로그인 만료. 위 로그인 절차 다시 |
 | `/status`에 `AI_USAGE_LIMIT` | 사용 한도. 기다리면 다음 실행에서 이어서 분석한다(메시지는 건너뛰지 않음) |
+| 로그에 "구성원 목록을 볼 수 없습니다" | 개발자 포털에서 Server Members Intent를 켜고 봇을 다시 시작 |
 | `/status`에 `CONFIG` | 이름 해석 실패. 위 "설정 해석 실패"와 같다 |
 | 비공개 채널 내용이 걱정됨 | `/channel list`의 자동 제외 목록. 의심되면 `/channel exclude`로 즉시 제외(본문 즉시 삭제) |
 | 배포 후 되돌리고 싶음 | `docs/DEPLOY.md`의 "롤백과 비상 조치" |

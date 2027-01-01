@@ -1,11 +1,11 @@
-"""T8 명령어, 검토, 채널 관리 테스트."""
+"""명령 권한, 채널 관리, 부서 관리 테스트."""
 
 from __future__ import annotations
 
 import pytest
 
-from bongpal import collector, commands, panels, render, tasks
-from bongpal.tasks import Actor, PermissionDenied, TaskError
+from bongpal import collector, commands, items, people, render
+from bongpal.items import Actor, ItemError, PermissionDenied
 from tests.fakes import BOT_ID, GUILD_ID, FakeRest, ch, days_ago, msg_id, raw_message, resolution
 
 MEMBER_ROLE = "r-member"
@@ -30,16 +30,16 @@ def test_actor_for_checks_guild_member_and_admin_roles() -> None:
     assert commands.actor_for("u3", set(), everyone, GUILD_ID).is_member
 
 
-ALL_COMMANDS = ["todo", "mytodo", "today", "task", "sync", "review", "status", "channel", "preview"]
+ADMIN_COMMANDS = ["review", "log", "status", "channel", "department", "preview"]
 
 
-@pytest.mark.parametrize("name", ALL_COMMANDS)
+@pytest.mark.parametrize("name", ["list", "my", "sync", "button", *ADMIN_COMMANDS])
 def test_non_members_cannot_use_any_command(name) -> None:
     with pytest.raises(PermissionDenied):
         commands.check_access(None, name)
 
 
-@pytest.mark.parametrize("name", ["review", "status", "channel", "preview"])
+@pytest.mark.parametrize("name", ADMIN_COMMANDS)
 def test_admin_only_commands(name) -> None:
     with pytest.raises(PermissionDenied):
         commands.check_access(Actor("user", "u", is_member=True), name)
@@ -47,52 +47,48 @@ def test_admin_only_commands(name) -> None:
 
 
 MEMBER = Actor("user", "u-alice", is_member=True)
-OTHER = Actor("user", "u-bob", is_member=True)
 ADMIN = Actor("user", "u-admin", is_admin=True, is_member=True)
 
 
-def test_unauthorized_changes_are_all_rejected(db, now) -> None:
-    commands.task_create(db, MEMBER, now, title="포스터", assignee=("u-alice", "가나다"))
-    [task] = tasks.list_tasks(db)
-    before = db.execute("SELECT * FROM change_log").fetchall()
-
-    with pytest.raises(PermissionDenied):
-        commands.task_edit(db, OTHER, now, task.id, title="뺏기")
-    with pytest.raises(PermissionDenied):
-        commands.task_done(db, OTHER, now, task.id)
-    pid = tasks.create_proposal(
-        db,
-        item_type="task",
-        kind="update",
-        target_id=task.id,
-        proposed={"status": "COMPLETED"},
-        source_message_ids=[],
-        dedupe_key="k",
-        now=now,
-    )
-    with pytest.raises(PermissionDenied):
-        panels.review_decide(panels.Ctx(db, GUILD_ID, MEMBER, now, "Asia/Seoul"), True, pid)
+def test_members_cannot_manage_channels_or_departments(db, now) -> None:
     with pytest.raises(PermissionDenied):
         commands.channel_exclude(db, MEMBER, now, _res(), "잡담")
     with pytest.raises(PermissionDenied):
         commands.channel_include(db, MEMBER, "잡담")
+    with pytest.raises(PermissionDenied):
+        commands.department_role(db, MEMBER, now, _res(), "r-member", True)
+    with pytest.raises(PermissionDenied):
+        commands.department_channel(db, MEMBER, now, ("pub", "잡담"), None)
+    with pytest.raises(PermissionDenied):
+        commands.department_list(db, MEMBER, _res())
+    assert collector.list_exclusions(db) == [] and people.departments(db) == {}
 
-    assert db.execute("SELECT * FROM change_log").fetchall() == before
-    assert tasks.get_proposal(db, pid).status == "PENDING"
-    assert collector.list_exclusions(db) == []
 
-
-def test_assignee_can_edit_and_complete(db, now) -> None:
-    commands.task_create(db, MEMBER, now, title="포스터", assignee=("u-alice", "가나다"))
-    [task] = tasks.list_tasks(db)
-    reply = commands.task_edit(
-        db, MEMBER, now, task.id, due_date="2026-12-09", status="IN_PROGRESS"
+def test_department_commands_change_list_mapping_and_open_items(db, now) -> None:
+    res = _res()
+    people.sync_departments(db, res, now)
+    assert people.departments(db) == {}  # 부서처럼 생긴 역할이 없다
+    db.execute(
+        "INSERT INTO sources (id, top_channel_id, kind, name, state, updated_at)"
+        " VALUES ('pub', 'pub', 'text', '잡담', 'ACTIVE', 'x')"
     )
-    assert "고쳤어요" in reply.text
-    commands.task_done(db, MEMBER, now, task.id)
-    assert tasks.get_task(db, task.id).status == "COMPLETED"
-    with pytest.raises(TaskError):
-        commands.task_edit(db, MEMBER, now, task.id, due_date="내일")
+    db.execute(
+        "INSERT INTO messages (id, source_id, top_channel_id, author_id, author_name, content,"
+        " created_at) VALUES ('1', 'pub', 'pub', 'u', 'n', 'c', 'x')"
+    )
+    item = items.create(db, title="현수막", source_message_ids=["1"], actor=Actor.ai(), now=now)
+    with pytest.raises(ItemError):
+        commands.department_channel(db, ADMIN, now, ("pub", "잡담"), "r-member")
+    with pytest.raises(ItemError):
+        commands.department_role(db, ADMIN, now, res, GUILD_ID, True)  # @everyone은 안 된다
+    commands.department_role(db, ADMIN, now, res, "r-member", True)
+    reply, changed = commands.department_channel(db, ADMIN, now, ("pub", "잡담"), "r-member")
+    assert changed == {item} and "운영진" in reply.text
+    assert items.get(db, item).department == "r-member"
+    people.sync_departments(db, res, now)  # 다음 실행에도 사람이 정한 연결은 그대로다
+    assert "운영진 · 잡담" in commands.department_list(db, ADMIN, res).text
+    _, changed = commands.department_role(db, ADMIN, now, res, "r-member", False)
+    assert changed == {item} and items.get(db, item).department is None
 
 
 async def test_channel_exclude_stops_collection_and_purges_immediately(db, now) -> None:
@@ -110,8 +106,8 @@ async def test_channel_exclude_stops_collection_and_purges_immediately(db, now) 
         rescan_days=7,
         retention_days=30,
     )
-    tid = tasks.create_task(
-        db, title="잡담에서 나온 업무", source_message_ids=[msg_id(at)], actor=Actor.ai(), now=now
+    tid = items.create(
+        db, title="잡담에서 나온 일정", source_message_ids=[msg_id(at)], actor=Actor.ai(), now=now
     )
 
     reply, changed = commands.channel_exclude(db, ADMIN, now, res, "잡담")
@@ -119,7 +115,7 @@ async def test_channel_exclude_stops_collection_and_purges_immediately(db, now) 
     assert changed and "제외했어요" in reply.text
     assert db.execute("SELECT content FROM messages").fetchone()[0] is None
     assert collector.pending_messages(db) == []
-    assert tasks.get_task(db, tid) is None
+    assert items.get(db, tid) is None
     assert [r["reason"] for r in collector.list_exclusions(db)] == ["COMMAND"]
     # 다음 해석부터는 DB 제외 목록이 반영된다.
     after = resolution(

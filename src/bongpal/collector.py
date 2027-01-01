@@ -500,21 +500,19 @@ async def collect(
     return stats
 
 
-# --- 새 채널 안내와 분석 대기열 ----------------------------------------------------
+# --- 새 채널과 분석 대기열 ----------------------------------------------------
 
 
-def pending_announcements(conn: sqlite3.Connection) -> list[sqlite3.Row]:
-    return conn.execute(
-        "SELECT id, name FROM sources WHERE announce_pending = 1 AND state = 'ACTIVE'"
-        " AND id = top_channel_id ORDER BY name"
-    ).fetchall()
-
-
-def mark_announced(conn: sqlite3.Connection, source_ids: list[str]) -> None:
-    with transaction(conn):
-        conn.executemany(
-            "UPDATE sources SET announce_pending = 0 WHERE id = ?", [(s,) for s in source_ids]
+def new_sources(conn: sqlite3.Connection, since: datetime) -> list[str]:
+    """`since` 뒤에 새로 모으기 시작한 채널 이름. `/status`에서 보여 준다."""
+    return [
+        r[0]
+        for r in conn.execute(
+            "SELECT name FROM sources WHERE state = 'ACTIVE' AND id = top_channel_id"
+            " AND first_collected_at >= ? ORDER BY name",
+            (iso(since),),
         )
+    ]
 
 
 def pending_messages(conn: sqlite3.Connection, limit: int | None = None) -> list[sqlite3.Row]:
@@ -540,6 +538,15 @@ def mark_analyzed(conn: sqlite3.Connection, message_ids: list[str], now: datetim
 def ai_calls_on(conn: sqlite3.Connection, day: str) -> int:
     row = conn.execute("SELECT calls FROM ai_usage WHERE day = ?", (day,)).fetchone()
     return int(row[0]) if row else 0
+
+
+def ai_budget(conn: sqlite3.Connection, day: str, limit: int) -> int:
+    """오늘 더 쓸 수 있는 AI 호출 수.
+
+    운영자가 특정 날짜에만 한도를 늘려 주려면 app_meta에 `ai_extra:<날짜>`를 넣는다.
+    """
+    extra = int(_meta_get(conn, f"ai_extra:{day}") or 0)
+    return max(0, limit + extra - ai_calls_on(conn, day))
 
 
 def record_ai_call(conn: sqlite3.Connection, day: str) -> None:

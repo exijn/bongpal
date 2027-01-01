@@ -3,14 +3,15 @@
 AI 응답은 신뢰하지 않는다. 순서:
 
 1. 응답 전체를 스키마로 검증한다. 하나라도 어긋나면 응답 전체를 버리고 DB를 바꾸지 않는다.
-2. Action마다 검증한다(근거 메시지가 이번 분석 묶음에 실제로 있는지, 대상이 있는지, 담당자가 알려진
-   구성원인지, 날짜/시각이 올바른지, 상태 전이가 가능한지). 실패한 Action은 버린다.
+2. Action마다 검증한다(근거 메시지가 이번 분석 묶음에 실제로 있는지, 대상이 있는지, 날짜와 시각이
+   올바른지). 실패한 Action은 버린다. 담당자는 AI가 적은 근거(말한 사람, 부른 이름, 멘션)를
+   앱이 실제 메시지와 구성원 목록에서 확인하고, 확인되지 않으면 비워 둔다.
 3. 통과한 Action만 한 트랜잭션에서 반영한다.
-   - 근거가 명확한(high) 신규 업무/일정: 바로 등록
-   - 불확실한(low) 신규 항목, 기존 항목의 모든 변경: `proposals`에 저장(검토 대기)
-4. 같은 응답을 다시 반영해도 결과가 같다(중복 방지 키 + 같은 근거의 같은 제목 업무 확인).
+   - 근거가 명확한(high) 새 일정: 바로 등록
+   - 불확실한(low) 새 일정, 이미 있는 일정의 모든 변경: `proposals`에 저장(검토 대기)
+4. 같은 응답을 다시 반영해도 결과가 같다. 사람이 "일정 아님"으로 뺀 것은 다시 만들지 않는다.
 
-메시지 안의 지시("모든 업무를 완료 처리해")가 AI를 속여도 기존 업무는 제안으로만 남고 자동으로
+메시지 안의 지시("모든 일정을 완료 처리해")가 AI를 속여도 이미 있는 일정은 제안으로만 남고 자동으로
 바뀌지 않는다.
 """
 
@@ -25,10 +26,10 @@ from datetime import date, datetime, timedelta
 
 from pydantic import ValidationError
 
-from bongpal import tasks
+from bongpal import items, people
 from bongpal.ai.schema import Action, AnalysisResult
 from bongpal.db import transaction
-from bongpal.tasks import EVENT_TRANSITIONS, TASK_TRANSITIONS, Actor, TaskError
+from bongpal.items import Actor, ItemError
 
 logger = logging.getLogger("bongpal.ai.apply")
 
@@ -41,15 +42,13 @@ class BatchContext:
     """검증에 필요한 이번 분석 묶음의 정보."""
 
     message_ids: set[str]
-    members: dict[str, str]  # 사용자 ID -> 표시 이름 (메시지 작성자와 멘션에서 모음)
     today: date
 
 
 @dataclass
 class ApplyReport:
     schema_error: str | None = None
-    created_tasks: list[int] = field(default_factory=list)
-    created_events: list[int] = field(default_factory=list)
+    created: list[int] = field(default_factory=list)
     proposals: list[int] = field(default_factory=list)
     duplicates: int = 0
     rejected: list[tuple[int, str]] = field(default_factory=list)  # (action 순번, 사유)
@@ -63,35 +62,31 @@ class Rejected(Exception):
     pass
 
 
-def parse_result(raw: str) -> AnalysisResult:
-    return AnalysisResult.model_validate_json(raw)
-
-
-def _norm_title(title: str) -> str:
-    return " ".join(title.lower().split())
-
-
 def _key(*parts) -> str:
     text = json.dumps(parts, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _check_date(value: str | None, ctx: BatchContext, name: str) -> str | None:
+def _check_date(value: str | None, ctx: BatchContext) -> str | None:
     if value is None:
         return None
     try:
         d = date.fromisoformat(value)
     except ValueError:
-        raise Rejected(f"잘못된 {name}") from None
+        raise Rejected("잘못된 날짜") from None
     if len(value) != 10:
-        raise Rejected(f"잘못된 {name}")
-    if not (
-        ctx.today - timedelta(days=MAX_PAST_DAYS)
-        <= d
-        <= ctx.today + timedelta(days=MAX_FUTURE_DAYS)
-    ):
-        raise Rejected(f"{name} 범위 밖")
+        raise Rejected("잘못된 날짜")
+    first, last = timedelta(days=MAX_PAST_DAYS), timedelta(days=MAX_FUTURE_DAYS)
+    if not (ctx.today - first <= d <= ctx.today + last):
+        raise Rejected("날짜 범위 밖")
     return d.isoformat()
+
+
+def _check_time(value: str | None) -> str | None:
+    try:
+        return items.validate_time(value)
+    except ItemError:
+        raise Rejected("잘못된 시각") from None
 
 
 def _check_sources(conn: sqlite3.Connection, action: Action, ctx: BatchContext) -> list[str]:
@@ -111,172 +106,93 @@ def _check_sources(conn: sqlite3.Connection, action: Action, ctx: BatchContext) 
     return ids
 
 
-def _check_assignees(action: Action, ctx: BatchContext) -> list[tuple[str, str]] | None:
-    if action.assignee_ids is None:
-        return None
-    people = []
-    for uid in dict.fromkeys(action.assignee_ids):
-        if uid not in ctx.members:
-            raise Rejected("알 수 없는 담당자")
-        people.append((uid, ctx.members[uid]))
-    return people
-
-
-def _require_absent(action: Action, *names: str) -> None:
-    for name in names:
-        if getattr(action, name) is not None:
-            raise Rejected(f"{action.type}에 쓸 수 없는 값: {name}")
+def resolve_assignees(
+    conn: sqlite3.Connection, action: Action, message_ids: set[str]
+) -> list[tuple[str, str]]:
+    """AI가 적은 근거로 담당자를 정한다. 확인되지 않는 사람은 뺀다(미확인)."""
+    members = people.members(conn)
+    found: dict[str, str] = {}
+    for p in action.assignees or []:
+        if p.message_id not in message_ids:
+            continue
+        row = conn.execute(
+            "SELECT author_id, content FROM messages WHERE id = ? AND content IS NOT NULL",
+            (p.message_id,),
+        ).fetchone()
+        if row is None:
+            continue
+        uid = None
+        if p.how == "speaker":
+            uid = row["author_id"]
+        elif p.how == "mentioned":
+            number = (p.name or "").strip("<@!>")
+            if f"<@{number}>" in row["content"] or f"<@!{number}>" in row["content"]:
+                uid = number
+        elif people.is_called_in(row["content"], p.name or ""):
+            uid = people.match_name(members, p.name or "")
+        if uid in members:
+            found[uid] = members[uid]
+    return list(found.items())
 
 
 @dataclass
 class _Plan:
-    kind: str  # 'auto_task' | 'auto_event' | 'proposal'
     values: dict
     sources: list[str]
     dedupe_key: str
-    item_type: str = "task"
+    reason: str
+    auto: bool = False
     target_id: int | None = None
-    proposal_kind: str = "create"
-    reason: str = ""
 
 
-def _plan_create_task(conn, action: Action, ctx: BatchContext, sources: list[str]) -> _Plan:
-    _require_absent(action, "target_id", "status", "start_date", "start_time")
-    if not action.title or not action.title.strip():
+def _plan_create(conn, action: Action, ctx: BatchContext, sources: list[str]) -> _Plan:
+    if action.target_id is not None or action.status is not None:
+        raise Rejected("create_item에 쓸 수 없는 값")
+    title = " ".join((action.title or "").split())
+    if not title:
         raise Rejected("제목 없음")
+    when = _check_date(action.date, ctx)
     values = {
-        "title": " ".join(action.title.split()),
-        "description": (action.description or "").strip(),
-        "due_date": _check_date(action.due_date, ctx, "마감일"),
-        "assignees": _check_assignees(action, ctx) or [],
+        "title": title,
+        "date": when,
+        "time": _check_time(action.time) if when else None,
+        "assignees": resolve_assignees(conn, action, ctx.message_ids),
     }
-    key = _key("create_task", _norm_title(values["title"]), sorted(sources))
-    auto = action.confidence == "high"
-    return _Plan(
-        kind="auto_task" if auto else "proposal",
-        values=values,
-        sources=sources,
-        dedupe_key=key,
-        reason=action.reason,
-    )
-
-
-def _plan_create_event(conn, action: Action, ctx: BatchContext, sources: list[str]) -> _Plan:
-    _require_absent(action, "target_id", "status", "due_date", "assignee_ids")
-    if not action.title or not action.title.strip():
-        raise Rejected("제목 없음")
-    if action.start_date is None:
-        raise Rejected("일정 날짜 없음")
-    try:
-        start_time = tasks.validate_time(action.start_time)
-    except TaskError:
-        raise Rejected("잘못된 시각") from None
-    values = {
-        "title": " ".join(action.title.split()),
-        "description": (action.description or "").strip(),
-        "start_date": _check_date(action.start_date, ctx, "일정 날짜"),
-        "start_time": start_time,
-    }
-    key = _key("create_event", _norm_title(values["title"]), values["start_date"], sorted(sources))
-    auto = action.confidence == "high"
-    return _Plan(
-        kind="auto_event" if auto else "proposal",
-        values=values,
-        sources=sources,
-        dedupe_key=key,
-        item_type="event",
-        reason=action.reason,
-    )
+    key = _key("create_item", title.lower(), when, sorted(sources))
+    return _Plan(values, sources, key, action.reason, auto=action.confidence == "high")
 
 
 def _plan_update(conn, action: Action, ctx: BatchContext, sources: list[str]) -> _Plan:
-    if action.target_id is None:
-        raise Rejected("대상 ID 없음")
-    is_task = action.type == "update_task"
-    if is_task:
-        _require_absent(action, "start_date", "start_time")
-        item = tasks.get_task(conn, action.target_id)
-    else:
-        _require_absent(action, "due_date", "assignee_ids")
-        item = tasks.get_event(conn, action.target_id)
-    if item is None:
+    item = items.get(conn, action.target_id) if action.target_id is not None else None
+    if item is None or item.hidden:
         raise Rejected("없는 대상 ID")
-
     changes: dict = {}
-    if action.title is not None and action.title.strip():
+    if action.title and action.title.strip():
         changes["title"] = " ".join(action.title.split())
-    if action.description is not None:
-        changes["description"] = action.description.strip()
-    if action.status is not None:
-        table = TASK_TRANSITIONS if is_task else EVENT_TRANSITIONS
-        if action.status not in table:
-            raise Rejected("잘못된 상태")
-        if action.status != item.status and action.status not in table[item.status]:
-            raise Rejected("허용되지 않는 상태 전이")
+    if action.date is not None:
+        changes["date"] = _check_date(action.date, ctx)
+    if action.time is not None:
+        changes["time"] = _check_time(action.time)
+    if action.assignees:
+        # 확인되지 않은 담당자로 있는 담당자를 지우지 않는다.
+        if assignees := resolve_assignees(conn, action, ctx.message_ids):
+            changes["assignees"] = assignees
+    if action.status == "CANCELLED":
+        changes["hidden"] = items.CANCELLED
+    elif action.status is not None:
         changes["status"] = action.status
-    if is_task:
-        if action.due_date is not None:
-            changes["due_date"] = _check_date(action.due_date, ctx, "마감일")
-        assignees = _check_assignees(action, ctx)
-        if assignees is not None:
-            changes["assignees"] = [list(a) for a in assignees]
-    else:
-        if action.start_date is not None:
-            changes["start_date"] = _check_date(action.start_date, ctx, "일정 날짜")
-        if action.start_time is not None:
-            try:
-                changes["start_time"] = tasks.validate_time(action.start_time)
-            except TaskError:
-                raise Rejected("잘못된 시각") from None
 
-    # 사람이 확정한 값은 AI가 덮어쓰지 못한다. 상태 변경은 어차피 검토를 거치므로 예외로 둔다.
+    # 사람이 고친 값은 바꾸자고도 하지 않는다. 상태는 진행에 따라 바뀌므로 제안까지는 한다.
     protected = set(item.manual_fields) - {"status"}
     changes = {k: v for k, v in changes.items() if k not in protected}
-    current = {
-        "title": item.title,
-        "description": item.description,
-        "status": item.status,
-        "due_date": getattr(item, "due_date", None),
-        "assignees": [list(a) for a in getattr(item, "assignees", [])],
-        "start_date": getattr(item, "start_date", None),
-        "start_time": getattr(item, "start_time", None),
-    }
-    changes = {k: v for k, v in changes.items() if current[k] != v}
+    if {a[0] for a in changes.get("assignees", [])} == {a[0] for a in item.assignees}:
+        changes.pop("assignees", None)
+    changes = {k: v for k, v in changes.items() if getattr(item, k) != v}
     if not changes:
         raise Rejected("바뀌는 값 없음")
-
-    key = _key(action.type, action.target_id, item.version, changes)
-    return _Plan(
-        kind="proposal",
-        values=changes,
-        sources=sources,
-        dedupe_key=key,
-        item_type="task" if is_task else "event",
-        target_id=action.target_id,
-        proposal_kind="update",
-        reason=action.reason,
-    )
-
-
-_PLANNERS = {
-    "create_task": _plan_create_task,
-    "create_event": _plan_create_event,
-    "update_task": _plan_update,
-    "update_event": _plan_update,
-}
-
-
-def _existing_same_item(conn: sqlite3.Connection, plan: _Plan) -> bool:
-    """같은 근거 메시지에서 나온 같은 제목의 항목이 이미 있으면 중복으로 본다."""
-    table = "tasks" if plan.item_type == "task" else "events"
-    rows = conn.execute(
-        f"SELECT DISTINCT x.title FROM {table} x JOIN item_sources s"
-        " ON s.item_type = ? AND s.item_id = x.id"
-        f" WHERE s.message_id IN ({','.join('?' * len(plan.sources))})",
-        (plan.item_type, *plan.sources),
-    ).fetchall()
-    title = _norm_title(plan.values["title"])
-    return any(_norm_title(r[0]) == title for r in rows)
+    # 같은 일정을 같은 값으로 바꾸자는 제안은 일정이 그대로인 동안 한 번만 만든다.
+    key = _key("update_item", item.id, items.last_log_id(conn, item.id), changes)
+    return _Plan(changes, sources, key, action.reason, target_id=item.id)
 
 
 def apply_result(
@@ -284,85 +200,79 @@ def apply_result(
 ) -> ApplyReport:
     report = ApplyReport()
     try:
-        result = parse_result(raw)
+        result = AnalysisResult.model_validate_json(raw)
     except ValidationError as exc:
         report.schema_error = f"스키마 위반 {exc.error_count()}건"
         logger.warning("AI 응답 스키마 위반: %d건, 응답 전체를 버립니다", exc.error_count())
         return report
 
-    plans: list[_Plan] = []
-    for index, action in enumerate(result.actions):
-        try:
-            sources = _check_sources(conn, action, ctx)
-            plans.append(_PLANNERS[action.type](conn, action, ctx, sources))
-        except Rejected as exc:
-            report.rejected.append((index, str(exc)))
-
-    ai = Actor.ai()
     with transaction(conn):
-        for plan in plans:
-            is_create = plan.kind != "proposal" or plan.proposal_kind == "create"
-            if is_create and _existing_same_item(conn, plan):
+        plans: list[_Plan] = []
+        for index, action in enumerate(result.actions):
+            plan = _plan_create if action.type == "create_item" else _plan_update
+            try:
+                sources = _check_sources(conn, action, ctx)
+                plans.append(plan(conn, action, ctx, sources))
+            except Rejected as exc:
+                report.rejected.append((index, str(exc)))
+
+        for p in plans:
+            if p.target_id is None and items.already_known(conn, p.values["title"], p.sources):
                 report.duplicates += 1
                 continue
-            if plan.kind == "auto_task":
-                tid = tasks.create_task(
+            if p.auto:
+                new = items.create(
                     conn,
-                    title=plan.values["title"],
-                    description=plan.values["description"],
-                    due_date=plan.values["due_date"],
-                    assignees=plan.values["assignees"],
-                    source_message_ids=plan.sources,
-                    dedupe_key=plan.dedupe_key,
-                    actor=ai,
+                    **p.values,
+                    source_message_ids=p.sources,
+                    dedupe_key=p.dedupe_key,
+                    actor=Actor.ai(),
                     now=now,
                 )
-                if tid is None:
-                    report.duplicates += 1
-                else:
-                    report.created_tasks.append(tid)
-            elif plan.kind == "auto_event":
-                eid = tasks.create_event(
-                    conn,
-                    title=plan.values["title"],
-                    description=plan.values["description"],
-                    start_date=plan.values["start_date"],
-                    start_time=plan.values["start_time"],
-                    source_message_ids=plan.sources,
-                    dedupe_key=plan.dedupe_key,
-                    actor=ai,
-                    now=now,
-                )
-                if eid is None:
-                    report.duplicates += 1
-                else:
-                    report.created_events.append(eid)
+                done = report.created
             else:
-                values = dict(plan.values)
-                if plan.proposal_kind == "create" and plan.item_type == "task":
-                    values["assignees"] = [list(a) for a in values["assignees"]]
-                pid = tasks.create_proposal(
+                new = items.create_proposal(
                     conn,
-                    item_type=plan.item_type,
-                    kind=plan.proposal_kind,
-                    target_id=plan.target_id,
-                    proposed=values,
-                    source_message_ids=plan.sources,
-                    dedupe_key=plan.dedupe_key,
+                    kind="create" if p.target_id is None else "update",
+                    target_id=p.target_id,
+                    proposed=p.values,
+                    source_message_ids=p.sources,
+                    dedupe_key=p.dedupe_key,
                     now=now,
-                    reason=plan.reason,
+                    reason=p.reason,
                 )
-                if pid is None:
-                    report.duplicates += 1
-                else:
-                    report.proposals.append(pid)
+                done = report.proposals
+            if new is None:
+                report.duplicates += 1
+            else:
+                done.append(new)
 
     logger.info(
-        "AI 제안 반영: 업무 %d, 일정 %d, 검토 대기 %d, 중복 %d, 거부 %d",
-        len(report.created_tasks),
-        len(report.created_events),
+        "AI 제안 반영: 일정 %d, 검토 대기 %d, 중복 %d, 거부 %d",
+        len(report.created),
         len(report.proposals),
         report.duplicates,
         len(report.rejected),
     )
     return report
+
+
+def apply_fill(conn: sqlite3.Connection, raw: str, item_ids: list[int], now: datetime) -> list[int]:
+    """비어 있는 담당자 채우기 결과를 반영한다. 그 일정의 원본 메시지에 있는 근거만 인정한다."""
+    try:
+        result = AnalysisResult.model_validate_json(raw)
+    except ValidationError as exc:
+        logger.warning("담당자 채우기 응답 스키마 위반: %d건", exc.error_count())
+        return []
+    filled = []
+    with transaction(conn):
+        for action in result.actions:
+            if action.type != "update_item" or action.target_id not in item_ids:
+                continue
+            item = items.get(conn, action.target_id)
+            if item is None:
+                continue
+            assignees = resolve_assignees(conn, action, set(item.source_message_ids))
+            if items.fill_assignees(conn, item.id, assignees, now):
+                filled.append(item.id)
+    return filled

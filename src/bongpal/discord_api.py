@@ -20,6 +20,10 @@ PUBLIC_THREAD_TYPES = frozenset({10, 11})  # 공지 스레드, 공개 스레드
 class DiscordFetchError(Exception):
     """조회 실패. 메시지 삭제로 해석하면 안 된다."""
 
+    def __init__(self, text: str, status: int = 0) -> None:
+        self.status = status
+        super().__init__(text)
+
 
 class DiscordRest:
     def __init__(self, http: discord.http.HTTPClient) -> None:
@@ -30,7 +34,9 @@ class DiscordRest:
             return await self._http.request(route, params=params)
         except discord.HTTPException as exc:
             # 응답 본문에는 채널 내용이 섞일 수 있으므로 상태 코드만 남긴다.
-            raise DiscordFetchError(f"{route.method} {route.path} -> HTTP {exc.status}") from None
+            raise DiscordFetchError(
+                f"{route.method} {route.path} -> HTTP {exc.status}", exc.status
+            ) from None
 
     async def guild_roles(self, guild_id: str) -> list[dict]:
         return await self._get(Route("GET", "/guilds/{guild_id}/roles", guild_id=guild_id))
@@ -78,3 +84,29 @@ class DiscordRest:
             params={"after": after_id, "limit": limit},
         )
         return sorted(data, key=lambda m: int(m["id"]))
+
+    async def members(self, guild_id: str) -> list[dict]:
+        """구성원 전체. 개발자 포털의 Server Members Intent가 꺼져 있으면 HTTP 403이다."""
+        result: list[dict] = []
+        after = "0"
+        while True:
+            page = await self._get(
+                Route("GET", "/guilds/{guild_id}/members", guild_id=guild_id),
+                params={"limit": 1000, "after": after},
+            )
+            result += page
+            if len(page) < 1000:
+                return result
+            after = max((m["user"]["id"] for m in page), key=int)
+
+    async def member(self, guild_id: str, user_id: str) -> dict | None:
+        """한 사람. Intent 없이도 조회할 수 있다. 서버에 없으면 None."""
+        route = Route(
+            "GET", "/guilds/{guild_id}/members/{user_id}", guild_id=guild_id, user_id=user_id
+        )
+        try:
+            return await self._get(route)
+        except DiscordFetchError as exc:
+            if exc.status == 404:
+                return None
+            raise

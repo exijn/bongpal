@@ -9,27 +9,23 @@ from types import SimpleNamespace
 
 import pytest
 
-from bongpal import briefing, collector, commands, tasks
+from bongpal import cards, collector, commands, items, people
 from bongpal.ai.provider import (
     MockProvider,
     ProviderError,
     ProviderErrorKind,
     create_provider,
 )
-from bongpal.briefing import PostedMessage
-from bongpal.pipeline import Pipeline, recover_interrupted, stage_status
+from bongpal.items import Actor
+from bongpal.pipeline import MORNING_STAGES, Pipeline, recover_interrupted, stage_status
 from bongpal.scheduler import Scheduler
-from bongpal.tasks import Actor
 from tests.fakes import (
-    BOT_ID,
-    FakeRest,
-    as_posted,
+    FakeBoardPort,
     ch,
     days_ago,
-    flat,
     msg_id,
+    person,
     raw_message,
-    resolution,
 )
 
 SETTINGS = SimpleNamespace(
@@ -53,47 +49,17 @@ class Crash(BaseException):
     """프로세스가 강제 종료된 것처럼 모든 except Exception을 지나쳐 빠져나간다."""
 
 
-class FakePort:
-    def __init__(self, conn) -> None:
-        self.conn = conn
-        self.rest = FakeRest()
-        self.bot_user_id = BOT_ID
-        self.posted: list = []
-        self.fail_posts = 0
-        self.crash_after_post = False
-        self.resolve_calls = 0
-
-    async def resolve(self):
-        self.resolve_calls += 1
-        return resolution(CHANNELS, collector.excluded_ids(self.conn))
-
-    async def post(self, channel_id: str, message) -> None:
-        assert channel_id == "out"
-        if self.fail_posts:
-            self.fail_posts -= 1
-            raise RuntimeError("Discord 503")
-        self.posted.append(message)
-        if self.crash_after_post:
-            self.crash_after_post = False
-            raise Crash()
-
-    async def recent_bot_messages(self, channel_id: str, limit: int) -> list:
-        return [as_posted(m) for m in reversed(self.posted)][:limit]
-
-
 def _action(mid: str, title: str) -> dict:
     return {
         "actions": [
             {
-                "type": "create_task",
+                "type": "create_item",
                 "target_id": None,
                 "title": title,
-                "description": None,
                 "status": None,
-                "due_date": "2026-12-01",
-                "start_date": None,
-                "start_time": None,
-                "assignee_ids": None,
+                "date": "2026-12-02",
+                "time": None,
+                "assignees": [],
                 "confidence": "high",
                 "reason": "요청과 수락",
                 "source_message_ids": [mid],
@@ -103,7 +69,7 @@ def _action(mid: str, title: str) -> dict:
 
 
 def _make(db, now, provider=None, settings=SETTINGS):
-    port = FakePort(db)
+    port = FakeBoardPort(db, CHANNELS)
     pipe = Pipeline(db, settings, provider or quiet(), port)
     pipe.clock = lambda: now
     return pipe, port
@@ -116,7 +82,11 @@ def _seed_message(port, now, content="금요일까지 포스터 부탁해요 / �
     return mid
 
 
-async def test_full_morning_run_collects_analyzes_applies_and_posts(db, now) -> None:
+def _alarms(port) -> list:
+    return [m for m in port.messages.values() if "일정 알림" in m.text]
+
+
+async def test_full_morning_run_makes_card_index_and_reminder(db, now) -> None:
     provider = MockProvider(
         responder=lambda p: _action(
             json.loads(p.split("<discord_messages>\n")[1].split("\n")[0])["id"], "포스터 만들기"
@@ -129,16 +99,76 @@ async def test_full_morning_run_collects_analyzes_applies_and_posts(db, now) -> 
 
     assert outcome.done and not outcome.analysis_failed
     key = "2026-12-01:morning"
-    assert [stage_status(db, key, s) for s in ("collect", "analyze", "apply", "post")] == ["OK"] * 4
-    [task] = tasks.list_tasks(db)
-    assert task.title == "포스터 만들기" and task.source_message_ids == [mid]
-    assert len(port.posted) == 1 and "포스터 만들기" in flat(port.posted[0])
-    assert port.posted[0].embeds[-1].footer.text.endswith(briefing.marker(key))
+    assert {stage_status(db, key, s) for s in MORNING_STAGES} == {"OK"}
+    [item] = items.list_items(db)
+    assert item.title == "포스터 만들기" and item.source_message_ids == [mid]
+    index, card, alarm = port.texts()
+    assert "포스터 만들기" in index and "포스터 만들기" in card
+    assert "내일이에요" in alarm and "포스터 만들기" in alarm
     assert collector.pending_messages(db) == []
     assert db.execute("SELECT raw FROM analysis_results").fetchone()[0] is None  # 반영 후 지운다
 
     again = await pipe.run_scheduled("morning")  # 같은 날 다시 불려도 아무것도 안 한다
-    assert again.done and len(port.posted) == 1 and len(provider.prompts) == 1
+    assert again.done and len(port.messages) == 3 and len(provider.prompts) == 1
+
+
+async def test_no_reminder_when_nothing_is_due_or_in_the_evening(db, now) -> None:
+    items.create(db, title="이틀 뒤", date="2026-12-03", actor=Actor.ai(), now=now)
+    pipe, port = _make(db, now)
+    await pipe.run_scheduled("morning")
+    assert _alarms(port) == []
+    items.create(db, title="내일", date="2026-12-02", actor=Actor.ai(), now=now)
+    await pipe.run_scheduled("evening")
+    assert _alarms(port) == [] and len(port.messages) == 3
+
+
+async def test_people_come_from_server_or_one_by_one(db, now) -> None:
+    pipe, port = _make(db, now)
+    port.rest.people = [person("u-1", "1101 이도윤"), person("u-2", "1102 박하린")]
+    _seed_message(port, now)
+    await pipe.run_sync()
+    assert set(people.members(db)) == {"u-1", "u-2"}
+    db.execute("DELETE FROM members")
+    db.commit()
+    pipe.clock = lambda: now + timedelta(minutes=1)
+    port.rest.members_intent = False  # 포털에서 Intent가 꺼져 있다: 대화에 나온 사람만
+    assert (await pipe.run_sync()).done
+    assert people.members(db) == {"u-1": "1101 이도윤"}
+
+
+async def test_fill_runs_once_within_budget_and_continues_next_day(db, now) -> None:
+    fill = {
+        "type": "update_item",
+        "title": None,
+        "status": None,
+        "date": None,
+        "time": None,
+        "confidence": "high",
+        "reason": "자원",
+        "source_message_ids": [],
+    }
+    provider = MockProvider(responses=[])
+    settings = SimpleNamespace(**{**vars(SETTINGS), "ai_max_calls_per_day": 1})
+    pipe, port = _make(db, now, provider, settings)
+    port.rest.people = [person("u-1", "1101 이도윤")]
+    mid = _seed_message(port, now, "내가 할게")
+    await pipe.run_sync()  # 수집과 분석에 오늘 한도를 다 쓴다
+    i = items.create(db, title="현수막", source_message_ids=[mid], actor=Actor.ai(), now=now)
+    db.execute(
+        "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('fill_pending', ?)", (f"[{i}]",)
+    )
+    db.commit()
+    await pipe.refresh("start")
+    assert len(provider.prompts) == 1 and items.get(db, i).assignees == []
+
+    person_ = {"how": "speaker", "message_id": mid, "name": None}
+    provider.responses = [{"actions": [{**fill, "target_id": i, "assignees": [person_]}]}]
+    pipe.clock = lambda: now + timedelta(days=1)
+    await pipe.refresh("daily")
+    assert items.get(db, i).assignees == [("u-1", "1101 이도윤")]
+    assert any("이도윤" in t for t in port.texts())
+    await pipe.refresh("daily")
+    assert len(provider.prompts) == 2  # 한 번 물어본 일정은 다시 묻지 않는다
 
 
 async def test_production_mock_leaves_messages_pending_for_codex(db, now) -> None:
@@ -153,13 +183,12 @@ async def test_production_mock_leaves_messages_pending_for_codex(db, now) -> Non
     assert stage_status(db, "2026-12-01:morning", "analyze") == "SKIPPED"
     assert mock.prompts == [] and collector.ai_calls_on(db, "2026-12-01") == 0
     assert [m["id"] for m in collector.pending_messages(db)] == [mid]
-    assert briefing.FAILURE_NOTICE not in flat(port.posted[0])
     assert "꺼져" in (await pipe.sync_reply()).text
 
     pipe.provider = MockProvider(responses=[_action(mid, "포스터 만들기")])  # Codex로 전환
     pipe.clock = lambda: now + timedelta(minutes=5)
     assert "마쳤어요" in (await pipe.sync_reply()).text
-    assert [t.title for t in tasks.list_tasks(db)] == ["포스터 만들기"]
+    assert [i.title for i in items.list_items(db)] == ["포스터 만들기"]
     assert collector.pending_messages(db) == []
 
 
@@ -179,58 +208,57 @@ async def test_apply_failure_rolls_back_analyzed_mark(db, now, monkeypatch) -> N
     first = await pipe.run_scheduled("morning")
 
     assert first.failed_stage == "apply"
-    assert tasks.list_tasks(db) == [] and len(collector.pending_messages(db)) == 1
+    assert items.list_items(db) == [] and len(collector.pending_messages(db)) == 1
 
     monkeypatch.setattr(collector, "mark_analyzed", original)
     assert (await pipe.run_scheduled("morning")).done
-    assert len(tasks.list_tasks(db)) == 1 and len(provider.prompts) == 1
+    assert len(items.list_items(db)) == 1 and len(provider.prompts) == 1
 
 
-async def test_post_failure_retry_does_not_call_ai_again(db, now) -> None:
+async def test_card_failure_retry_does_not_call_ai_again(db, now) -> None:
     provider = quiet()
     pipe, port = _make(db, now, provider)
     _seed_message(port, now)
-    port.fail_posts = 1
+    port.fail_sends = 1
 
     first = await pipe.run_scheduled("morning")
-    assert not first.done and first.failed_stage == "post"
-    assert len(provider.prompts) == 1
-
-    second = await pipe.run_scheduled("morning")
-    assert second.done
-    assert len(provider.prompts) == 1  # AI를 다시 부르지 않았다
-    assert len(port.posted) == 1
+    assert not first.done and first.failed_stage == "board"
+    assert (await pipe.run_scheduled("morning")).done
+    assert len(provider.prompts) == 1 and len(port.messages) == 1  # 목록만
 
 
-async def test_crash_after_post_before_record_does_not_duplicate(db, now) -> None:
+async def test_crash_after_reminder_before_record_does_not_duplicate(db, now) -> None:
+    i = items.create(db, title="내일", date="2026-12-02", actor=Actor.ai(), now=now)
     pipe, port = _make(db, now)
-    port.crash_after_post = True
+    await pipe.run_sync()
+    port.crash_after_send = Crash()
     with pytest.raises(Crash):
         await pipe.run_scheduled("morning")
-    assert len(port.posted) == 1
-    assert stage_status(db, "2026-12-01:morning", "post") == "RUNNING"
+    assert len(_alarms(port)) == 1
+    assert db.execute("SELECT COUNT(*) FROM reminders").fetchone()[0] == 0
 
     # 재시작: 새 파이프라인(새 잠금), 중단 기록 정리 후 이어서 실행
     restarted = Pipeline(db, SETTINGS, quiet(), port)
     restarted.clock = lambda: now
     assert recover_interrupted(db, now) == 1
-    outcome = await restarted.run_scheduled("morning")
+    assert (await restarted.run_scheduled("morning")).done
+    assert len(_alarms(port)) == 1  # 중복 게시 없음
+    assert [tuple(r)[:3] for r in db.execute("SELECT * FROM reminders")] == [
+        (i, "2026-12-02", "D1")
+    ]
 
-    assert outcome.done
-    assert len(port.posted) == 1  # 중복 게시 없음
 
-
-async def test_old_text_marker_in_channel_prevents_second_post(db, now) -> None:
-    """예전 버전이 올리다 멈춘 브리핑이 있으면 새 버전이 다시 올리지 않는다."""
-    pipe, port = _make(db, now)
-    old = PostedMessage("예전 본문\n-# 박봉팔 브리핑 2026-12-01:morning (1/5)")
-
-    async def recent(channel_id, limit):
-        return [old]
-
-    port.recent_bot_messages = recent
-    outcome = await pipe.run_scheduled("morning")
-    assert outcome.done and port.posted == []
+async def test_daily_refresh_updates_d_day_without_analysis(db, now) -> None:
+    items.create(db, title="포스터", date="2026-12-05", actor=Actor.ai(), now=now)
+    provider = quiet()
+    pipe, port = _make(db, now, provider)
+    await pipe.refresh("start")
+    assert "D-4" in port.texts()[1]
+    before = list(port.messages)
+    pipe.clock = lambda: now + timedelta(days=1)
+    await pipe.refresh("daily")
+    assert list(port.messages) == before and "D-3" in port.texts()[1]
+    assert provider.prompts == []
 
 
 async def test_crash_mid_run_leaves_no_permanent_lock(db, now) -> None:
@@ -250,8 +278,8 @@ async def test_crash_mid_run_leaves_no_permanent_lock(db, now) -> None:
     assert (await pipe.run_scheduled("morning")).done
 
 
-async def test_ai_failure_briefs_from_existing_db_with_notice(db, now) -> None:
-    tasks.create_task(db, title="기존 업무", due_date="2026-12-01", actor=Actor.ai(), now=now)
+async def test_ai_failure_still_updates_cards_and_reminds(db, now) -> None:
+    items.create(db, title="기존 일정", date="2026-12-02", actor=Actor.ai(), now=now)
     provider = MockProvider(responses=[ProviderError(ProviderErrorKind.AUTH, "종료 코드 1")])
     pipe, port = _make(db, now, provider)
     _seed_message(port, now)
@@ -259,10 +287,8 @@ async def test_ai_failure_briefs_from_existing_db_with_notice(db, now) -> None:
     outcome = await pipe.run_scheduled("morning")
 
     assert outcome.done and outcome.analysis_failed
-    [message] = port.posted
-    text = flat(message)
-    assert "기존 업무" in text and briefing.FAILURE_NOTICE in text
-    assert "AUTH" not in text
+    assert len(_alarms(port)) == 1 and len(port.messages) == 3
+    assert "AUTH" not in "".join(port.texts())
     assert len(collector.pending_messages(db)) == 1  # 분석 못 한 메시지는 다음에 다시
     row = db.execute(
         "SELECT error FROM run_log WHERE stage = 'analyze' ORDER BY id DESC"
@@ -311,7 +337,7 @@ async def test_sync_and_scheduled_runs_do_not_overlap(db, now) -> None:
     assert not second.done()
     gate.set()
     assert (await running).done and (await second).done
-    assert len(port.posted) == 1
+    assert len(port.messages) == 1
 
     reply = await pipe.sync_reply()
     assert "마쳤어요" in reply.text
@@ -321,7 +347,10 @@ async def test_channel_exclude_applies_before_next_scheduled_run(db, now) -> Non
     pipe, port = _make(db, now)
     mid = _seed_message(port, now)
     await pipe.run_sync()
-    tasks.create_task(db, title="잡담 업무", source_message_ids=[mid], actor=Actor.ai(), now=now)
+    items.create(db, title="잡담 일정", source_message_ids=[mid], actor=Actor.ai(), now=now)
+    pipe.clock = lambda: now + timedelta(minutes=1)
+    await pipe.run_sync()
+    assert any("잡담 일정" in t for t in port.texts())
     admin = Actor("user", "u-admin", is_admin=True, is_member=True)
 
     res = await port.resolve()
@@ -331,28 +360,20 @@ async def test_channel_exclude_applies_before_next_scheduled_run(db, now) -> Non
     port.rest.calls.clear()
     await pipe.run_scheduled("morning")
     assert "pub" not in port.rest.calls
-    assert "잡담 업무" not in flat(port.posted[-1])
+    assert not any("잡담 일정" in t for t in port.texts())
 
 
-async def test_scheduler_retries_then_posts_generic_notice(db, now) -> None:
+async def test_scheduler_retries_three_times_then_stops_quietly(db, now) -> None:
     pipe, port = _make(db, now)
     retries: list[tuple[str, str]] = []
     sched = Scheduler(pipe, SETTINGS, schedule_retry=lambda k, key, when: retries.append((k, key)))
-    port.fail_posts = 10
+    port.fail_sends = 10
 
     await sched.run("morning")
     await sched.run("morning", "2026-12-01:morning")
-    assert retries == [("morning", "2026-12-01:morning")] * 2
-    port.fail_posts = 1  # 마지막 시도는 실패, 안내 게시는 성공
     await sched.run("morning", "2026-12-01:morning")
-
-    assert len(retries) == 2
-    [notice] = port.posted
-    assert flat(notice) == (
-        f"{briefing.GENERIC_FAILURE_TEXT}\n{briefing.marker('2026-12-01:morning')}"
-    )
-    assert not await pipe.post_failure_notice("2026-12-01:morning")  # 안내도 한 번만
-    assert len(port.posted) == 1
+    assert retries == [("morning", "2026-12-01:morning")] * 2
+    assert port.messages == {}  # 실패 안내를 채널에 올리지 않는다
 
 
 async def test_startup_recovers_and_catches_up_missed_run(db, now) -> None:
@@ -373,7 +394,28 @@ async def test_startup_recovers_and_catches_up_missed_run(db, now) -> None:
     assert sched.due_catch_up(at) == ["morning"]
     await sched.startup()
 
-    assert len(port.posted) == 1
+    assert cards.identify((await port.own_messages("out"))[-1]) == ("index", 0)
     assert sched.due_catch_up(at) == []
     late = at + timedelta(hours=5)
     assert sched.due_catch_up(late) == []  # 창(3시간)이 지나면 따라잡지 않는다
+
+
+async def test_startup_refreshes_cards_when_nothing_was_missed(db, now) -> None:
+    items.create(db, title="포스터", actor=Actor.ai(), now=now)
+    provider = quiet()
+    pipe, port = _make(db, now, provider)
+    await Scheduler(pipe, SETTINGS, schedule_retry=lambda *a: None).startup()
+    assert len(port.messages) == 2 and provider.prompts == []
+
+
+async def test_failed_startup_refresh_is_retried(db, now) -> None:
+    items.create(db, title="포스터", actor=Actor.ai(), now=now)
+    pipe, port = _make(db, now)
+    retries: list[tuple[str, str]] = []
+    sched = Scheduler(pipe, SETTINGS, schedule_retry=lambda k, key, when: retries.append((k, key)))
+    port.fail_sends = 1
+    await sched.startup()
+    [(kind, key)] = retries
+    assert kind == "start" and port.messages == {}
+    await sched.run(kind, key)
+    assert len(port.messages) == 2 and len(retries) == 1

@@ -242,13 +242,20 @@ async def test_unresolved_config_collects_nothing(db, now) -> None:
     assert stats.errors and rest.calls == {}
 
 
-async def test_new_channel_is_announced_once(db, now) -> None:
+async def test_new_channels_are_listed_for_status(db, now) -> None:
     rest = FakeRest()
-    await _collect(db, rest, resolution([OUT, PUB]), now)
-    assert [r["id"] for r in collector.pending_announcements(db)] == ["pub"]
-    collector.mark_announced(db, ["pub"])
+    await _collect(db, rest, resolution([OUT, PUB]), now - timedelta(days=10))
     await _collect(db, rest, resolution([OUT, PUB, NOTICE]), now)
-    assert [r["id"] for r in collector.pending_announcements(db)] == ["notice"]
+    assert collector.new_sources(db, now - timedelta(days=7)) == [NOTICE["name"]]
+
+
+def test_ai_budget_allows_extra_calls_only_on_that_day(db) -> None:
+    collector.record_ai_call(db, "2026-12-01")
+    assert collector.ai_budget(db, "2026-12-01", 1) == 0
+    db.execute("INSERT INTO app_meta (key, value) VALUES ('ai_extra:2026-12-01', '2')")
+    db.commit()
+    assert collector.ai_budget(db, "2026-12-01", 1) == 2
+    assert collector.ai_budget(db, "2026-12-02", 1) == 1
 
 
 def test_env_exclusions_are_seeded_only_once(db, now) -> None:

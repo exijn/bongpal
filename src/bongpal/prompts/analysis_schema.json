@@ -1,7 +1,9 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["actions"],
+  "required": [
+    "actions"
+  ],
   "properties": {
     "actions": {
       "type": "array",
@@ -12,32 +14,109 @@
           "type",
           "target_id",
           "title",
-          "description",
           "status",
-          "due_date",
-          "start_date",
-          "start_time",
-          "assignee_ids",
+          "date",
+          "time",
+          "assignees",
           "confidence",
           "reason",
           "source_message_ids"
         ],
         "properties": {
-          "type": {"type": "string", "enum": ["create_task", "create_event", "update_task", "update_event"]},
-          "target_id": {"type": ["integer", "null"]},
-          "title": {"type": ["string", "null"]},
-          "description": {"type": ["string", "null"]},
-          "status": {
-            "type": ["string", "null"],
-            "enum": ["PENDING", "IN_PROGRESS", "BLOCKED", "COMPLETED", "CANCELLED", "SCHEDULED", null]
+          "type": {
+            "type": "string",
+            "enum": [
+              "create_item",
+              "update_item"
+            ]
           },
-          "due_date": {"type": ["string", "null"]},
-          "start_date": {"type": ["string", "null"]},
-          "start_time": {"type": ["string", "null"]},
-          "assignee_ids": {"type": ["array", "null"], "items": {"type": "string"}},
-          "confidence": {"type": "string", "enum": ["high", "low"]},
-          "reason": {"type": "string"},
-          "source_message_ids": {"type": "array", "items": {"type": "string"}}
+          "target_id": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "TODO",
+              "DOING",
+              "DONE",
+              "CANCELLED",
+              null
+            ]
+          },
+          "date": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "time": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "assignees": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "how",
+                "message_id",
+                "name"
+              ],
+              "properties": {
+                "how": {
+                  "type": "string",
+                  "enum": [
+                    "speaker",
+                    "named",
+                    "mentioned"
+                  ]
+                },
+                "message_id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          },
+          "confidence": {
+            "type": "string",
+            "enum": [
+              "high",
+              "low"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "source_message_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
         }
       }
     }
