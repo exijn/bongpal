@@ -164,5 +164,8 @@
   완료 처리와 되돌리기, 업무 추가 입력 창, 업무 상세. `/todo` `/mytodo` `/today` `/review` `/status`도 같은 모양, `/preview` 추가.
 - 수집, 백필, AI 프롬프트, 기존 업무와 일정은 바꾸지 않았다. DB 구조도 그대로라 migration이 없다.
 - 함께 고친 것: 분석과 게시가 같은 초에 끝나면 방금 만든 업무가 "새 업무" 건수에서 빠지던 문제.
-- 실행한 검증: ruff check, ruff format --check, pytest 217개 통과(로컬).
+- 실행한 검증: ruff check, ruff format --check, pytest 217개 통과(로컬). Actions test, image 통과, 배포 `deployed`, 서버
+  healthy. 서버에서 운영 DB를 읽기 전용으로 열어 아침/저녁 미리보기와 목록, 검토, 상세 화면을 만들었고 모두 Discord 길이
+  제한 안이다. 채널에는 아무것도 올리지 않았고 업무, 일정, 메시지 수는 배포 전과 같다.
+- 지켜볼 것: 지난 업무가 5건을 넘으면 "지금 챙길 일"이 지난 업무로만 차서 오늘 마감이 "외 N건"에 들어간다(요청한 순서대로다).
 - 확인 못 함: 실제 Discord에서 보이는 모양과 버튼 동작(CHECKLIST, `/preview`로 확인).
